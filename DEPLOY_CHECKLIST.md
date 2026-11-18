@@ -67,3 +67,12 @@ Contracts are deployed in this order (do NOT reorder — later contracts take ea
     npx hardhat run scripts/deploy-demo-contracts-arbitrum.js --network arbitrumSepolia
     ```
     Then wire them per DEPLOY_RUNBOOK_ARB_SEPOLIA.md §2.
+
+---
+
+## TODOs before mainnet
+
+- [ ] **Option B — receiver tolerates small future skew**: in `StableGuardCREReceiver.onReport()`,
+      change the freshness guard to `observedAt > block.timestamp + 30` so the contract itself
+      absorbs CRE DON clock lead without requiring a workflow workaround.
+      Current workaround: `observedAt = nowSec - 10` in `main.ts` (Option A, demo-only).

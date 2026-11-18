@@ -177,7 +177,9 @@ const onCronTrigger = (runtime: Runtime<Config>): string => {
       results.map(r => "0x" as `0x${string}`),
       compositeScore,
       marketStress,
-      BigInt(nowSec),
+      // Subtract 10 s to tolerate CRE DON clock leading Arbitrum sequencer by ~2 s.
+      // The receiver rejects observedAt > block.timestamp; this keeps us safely in the past.
+      BigInt(nowSec - 10),
     ]
   )
 
