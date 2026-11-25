@@ -2,7 +2,7 @@
   "_comment": "Demo config — Morpho path. Same TestPriceFeed and forwarder as arbitrum-demo; consumerAddress = MorphoCREReceiver (deployed by demo-wire-morpho.js). Fill in consumerAddress and demoFeedAddress before recording.",
   "schedule": "*/30 * * * * *",
   "chainSelectorName": "ethereum-testnet-sepolia-arbitrum-1",
-  "consumerAddress": "0x9E44d655c8958Cbb080030047948BA2857b10458",
+  "consumerAddress": "0xB7C7450FB4C3624Ef21054d044B8d208AdE4da6b",
   "chainSelector": "3478487238524512106",
   "coins": [
     {
