@@ -107,12 +107,13 @@ interface ICustomerOverrideModule {
  *   holdLedger        ProtectionHoldLedger (must transferCoordinator to this address after deploy;
  *                     governance on the ledger can call forceTransferCoordinator as an emergency
  *                     override if this receiver becomes compromised or unresponsive)
- *   maxReportAge      Maximum seconds between a report's observedAt and block.timestamp.
- *                     Reports with observedAt in the future or older than this window are
- *                     rejected (ReportTooOld).  Per-coin replay protection: each coin's
- *                     observedAt must exceed lastAcceptedObservedAt[coin]; stale coins emit
- *                     CoinReportSkippedStale and are skipped without failing the whole report.
- *                     Suggested: 3600.
+ *   maxReportAge      Maximum seconds a report's observedAt may lag block.timestamp.
+ *                     Reports older than this are rejected (ReportTooOld).
+ *                     Reports up to MAX_FUTURE_SKEW (30 s) ahead of block.timestamp are
+ *                     accepted and treated as age 0; further ahead → ReportFromFuture.
+ *                     Per-coin replay protection: each coin's observedAt must exceed
+ *                     lastAcceptedObservedAt[coin]; stale coins emit CoinReportSkippedStale
+ *                     and are skipped without failing the whole report.  Suggested: 3600.
  */
 contract StableGuardCREReceiver {
     address                public immutable forwarder;
@@ -122,6 +123,7 @@ contract StableGuardCREReceiver {
     uint64                 public immutable localChainSelector;
     IProtectionHoldLedger  public immutable holdLedger;
     uint256                public immutable maxReportAge;
+    uint256                public constant  MAX_FUTURE_SKEW = 30; // seconds of tolerated DON clock lead
 
     uint8   public lastCompositeScore;
     uint8   public lastMarketStress;
@@ -184,6 +186,7 @@ contract StableGuardCREReceiver {
 
     error UnauthorizedForwarder(address caller);
     error ReportTooOld(uint256 observedAt, uint256 blockTimestamp, uint256 maxAge);
+    error ReportFromFuture(uint256 observedAt, uint256 blockTime);
     error DuplicateCoin(address coin);
     error UnauthorizedAdmin(address caller);
     error UnauthorizedWorkflow(address workflowOwner, bytes32 workflowId);
@@ -361,8 +364,12 @@ contract StableGuardCREReceiver {
         fullReports;
 
         // ── Report validation guards ───────────────────────────────────────────
-        // Freshness: reject reports from the future or older than maxReportAge.
-        if (observedAt > block.timestamp || block.timestamp - observedAt > maxReportAge)
+        // Freshness: accept up to MAX_FUTURE_SKEW seconds ahead (DON clock lead);
+        // further ahead → ReportFromFuture; older than maxReportAge → ReportTooOld.
+        if (observedAt > block.timestamp + MAX_FUTURE_SKEW)
+            revert ReportFromFuture(observedAt, block.timestamp);
+        uint256 reportAge = observedAt <= block.timestamp ? block.timestamp - observedAt : 0;
+        if (reportAge > maxReportAge)
             revert ReportTooOld(observedAt, block.timestamp, maxReportAge);
         // Duplicate-asset: reject reports listing the same coin address twice,
         // which would process one signal as two independent depeg events.

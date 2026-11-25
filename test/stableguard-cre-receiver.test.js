@@ -556,4 +556,80 @@ describe("StableGuardCREReceiver", function () {
             );
         });
     });
+
+    // ── Freshness guard: clock-skew tolerance ─────────────────────────────────
+    // MAX_FUTURE_SKEW = 30 s.  Reports up to 30 s ahead of block.timestamp are
+    // treated as age 0 and accepted.  Reports > 30 s ahead → ReportFromFuture.
+    // The existing max-age (too-old) check is unchanged.
+
+    describe("freshness guard (clock-skew tolerance)", function () {
+        let fwdF, rcvF;
+        const MAX_REPORT_AGE_F = 3600n;
+
+        function makeReportF(observedAt) {
+            const coder = ethers.AbiCoder.defaultAbiCoder();
+            return coder.encode(
+                ["address[]", "uint256[]", "uint256[]", "uint8[]", "bytes[]", "uint8", "uint8", "uint256"],
+                [[], [], [], [], [], 0, 0, observedAt]
+            );
+        }
+
+        beforeEach(async function () {
+            [, fwdF] = await ethers.getSigners();
+            const ReceiverFactory = await ethers.getContractFactory("StableGuardCREReceiver");
+            rcvF = await ReceiverFactory.deploy(
+                fwdF.address,
+                ethers.ZeroAddress,  // exposureRegistry
+                ethers.ZeroAddress,  // eventRegistry
+                ethers.ZeroAddress,  // vault
+                1n,
+                ethers.ZeroAddress,  // holdLedger
+                MAX_REPORT_AGE_F
+            );
+            await rcvF.waitForDeployment();
+        });
+
+        it("observedAt = block.timestamp + 2 → accepted", async function () {
+            const nextTs = BigInt(await time.latest()) + 100n;
+            await time.setNextBlockTimestamp(nextTs);
+            await expect(
+                rcvF.connect(fwdF).onReport("0x", makeReportF(nextTs + 2n))
+            ).to.not.be.reverted;
+        });
+
+        it("observedAt = block.timestamp + 30 → accepted (at MAX_FUTURE_SKEW boundary)", async function () {
+            const nextTs = BigInt(await time.latest()) + 100n;
+            await time.setNextBlockTimestamp(nextTs);
+            await expect(
+                rcvF.connect(fwdF).onReport("0x", makeReportF(nextTs + 30n))
+            ).to.not.be.reverted;
+        });
+
+        it("observedAt = block.timestamp + 31 → reverts ReportFromFuture", async function () {
+            const nextTs = BigInt(await time.latest()) + 100n;
+            await time.setNextBlockTimestamp(nextTs);
+            await expect(
+                rcvF.connect(fwdF).onReport("0x", makeReportF(nextTs + 31n))
+            ).to.be.revertedWithCustomError(rcvF, "ReportFromFuture")
+             .withArgs(nextTs + 31n, nextTs);
+        });
+
+        it("observedAt = block.timestamp - maxReportAge → accepted (at max-age boundary)", async function () {
+            const nextTs = BigInt(await time.latest()) + 100n;
+            await time.setNextBlockTimestamp(nextTs);
+            await expect(
+                rcvF.connect(fwdF).onReport("0x", makeReportF(nextTs - MAX_REPORT_AGE_F))
+            ).to.not.be.reverted;
+        });
+
+        it("observedAt = block.timestamp - maxReportAge - 1 → reverts ReportTooOld", async function () {
+            const nextTs = BigInt(await time.latest()) + 100n;
+            await time.setNextBlockTimestamp(nextTs);
+            const tooOld = nextTs - MAX_REPORT_AGE_F - 1n;
+            await expect(
+                rcvF.connect(fwdF).onReport("0x", makeReportF(tooOld))
+            ).to.be.revertedWithCustomError(rcvF, "ReportTooOld")
+             .withArgs(tooOld, nextTs, MAX_REPORT_AGE_F);
+        });
+    });
 });

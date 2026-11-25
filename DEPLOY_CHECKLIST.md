@@ -72,7 +72,8 @@ Contracts are deployed in this order (do NOT reorder — later contracts take ea
 
 ## TODOs before mainnet
 
-- [ ] **Option B — receiver tolerates small future skew**: in `StableGuardCREReceiver.onReport()`,
-      change the freshness guard to `observedAt > block.timestamp + 30` so the contract itself
-      absorbs CRE DON clock lead without requiring a workflow workaround.
-      Current workaround: `observedAt = nowSec - 10` in `main.ts` (Option A, demo-only).
+- [x] **Option B — receiver tolerates small future skew**: `MAX_FUTURE_SKEW = 30` constant added
+      to `StableGuardCREReceiver`; freshness guard now accepts `observedAt` up to 30 s ahead of
+      `block.timestamp` (treated as age 0) and reverts `ReportFromFuture` beyond that.
+      Done in commit "Receiver: tolerate up to 30s future clock skew (ReportFromFuture beyond)".
+      The workflow workaround (`observedAt = nowSec - 10` in `main.ts`) can be removed before mainnet.

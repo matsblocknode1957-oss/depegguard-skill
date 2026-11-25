@@ -372,15 +372,15 @@ describe("ExposureRegistry binding", function () {
             ).to.be.revertedWithCustomError(receiverShort, "ReportTooOld");
         });
 
-        it("reverts ReportTooOld when observedAt is in the future", async function () {
+        it("reverts ReportFromFuture when observedAt is > 30s in the future", async function () {
             const now = BigInt(await time.latest());
-            const future = now + 1000n;
+            const future = now + 1000n; // 1000s ahead — well beyond MAX_FUTURE_SKEW (30s)
             await expect(
                 receiverShort.connect(forwarder).onReport(
                     "0x",
                     encodeReport([coinA.address], [0], 0, future)
                 )
-            ).to.be.revertedWithCustomError(receiverShort, "ReportTooOld");
+            ).to.be.revertedWithCustomError(receiverShort, "ReportFromFuture");
         });
 
         it("reverts DuplicateCoin when coins[] contains the same address twice", async function () {
