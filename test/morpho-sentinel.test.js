@@ -747,4 +747,142 @@ describe("StableGuardCREReceiver + MorphoSentinelAdapter integration", function 
             "event must reach NORMAL after cooldown"
         );
     });
+
+    // ── T-29: stale RECOVERY_PENDING (7-day wait) closes as NORMAL ──────────
+    // Scenario that matches the on-chain Morpho demo event:
+    //   • destination slot 0 is COMPLETE
+    //   • hold released (activeHoldCount == 0)
+    //   • recoveryCooldown (900 s) elapsed long ago
+    //   • pendingTTL (3600 s) elapsed long ago
+    //   • eventTTL NOT elapsed (we use 30 days so the 7-day wait is safe)
+    // With the fixed vaultFrozen check the receiver must skip the frozen branch,
+    // reach finalizeRecovery, and terminate the event as NORMAL (7).
+
+    describe("stale RECOVERY_PENDING: 7-day wait (T-29)", function () {
+        let rv29, er29, hl29, reg29, mv29, ad29;
+        let coinAddr29;
+        let _ts29;
+
+        const WATCH_T29      = 1;
+        const CONFIRM_T29    = 2;
+        const STABILITY_T29  = 3;
+        const EVENT_TTL_T29  = 2592000n;  // 30 days — well beyond the 7-day time.increase
+        const PENDING_TTL_T29 = 3600n;
+        const COOLDOWN_T29   = 900n;
+        const MAX_AGE_T29    = 7776000n;  // 90 days — large so reports never go stale
+        const LOCAL_CS_T29   = 1n;
+        const ABS_CAP_T29 = 1_000_000n;
+        const REL_CAP_T29 =   500_000n;
+        const ALLOC_T29   =   200_000n;
+        const ADAPTER_ADDR_T29 = "0x000000000000000000000000000000000000dEaD";
+
+        function encodeReport29(coins, signalLevels, compositeScore) {
+            const coder29 = ethers.AbiCoder.defaultAbiCoder();
+            const observedAt = ++_ts29;
+            return coder29.encode(
+                ["address[]", "uint256[]", "uint256[]", "uint8[]", "bytes[]", "uint8", "uint8", "uint256"],
+                [coins, coins.map(() => ethers.parseUnits("0.98", 8)), coins.map(() => 200n),
+                 signalLevels, coins.map(() => "0x"), compositeScore, 1, observedAt]
+            );
+        }
+
+        beforeEach(async function () {
+            [forwarder, vaultOwner, admin, coinSigner, oracleSigner, irmSigner] =
+                await ethers.getSigners();
+
+            _ts29 = BigInt((await ethers.provider.getBlock("latest")).timestamp) - 1000n;
+            coinAddr29 = coinSigner.address;
+
+            const MockMorpho = await ethers.getContractFactory("MockMorphoVaultV2");
+            mv29 = await MockMorpho.deploy(vaultOwner.address);
+
+            const LedgerFactory = await ethers.getContractFactory("ProtectionHoldLedger");
+            hl29 = await LedgerFactory.deploy(admin.address, admin.address);
+
+            const ExposureFactory = await ethers.getContractFactory("ExposureRegistry");
+            reg29 = await ExposureFactory.deploy(admin.address);
+
+            const RegistryFactory = await ethers.getContractFactory("DepegEventRegistry");
+            er29 = await RegistryFactory.deploy(
+                admin.address, WATCH_T29, CONFIRM_T29, STABILITY_T29,
+                EVENT_TTL_T29, PENDING_TTL_T29, COOLDOWN_T29
+            );
+
+            const ReceiverFactory = await ethers.getContractFactory("StableGuardCREReceiver");
+            rv29 = await ReceiverFactory.deploy(
+                forwarder.address, await reg29.getAddress(), await er29.getAddress(),
+                await mv29.getAddress(), LOCAL_CS_T29, await hl29.getAddress(), MAX_AGE_T29
+            );
+
+            await er29.connect(admin).setHoldLedger(await hl29.getAddress());
+            await er29.connect(admin).transferController(await rv29.getAddress());
+            await hl29.connect(admin).transferCoordinator(await rv29.getAddress());
+
+            await reg29.connect(admin).registerExposure(
+                await mv29.getAddress(), addrToBytes32(coinAddr29)
+            );
+
+            const AdapterFactory = await ethers.getContractFactory("MorphoSentinelAdapter");
+            ad29 = await AdapterFactory.deploy(await mv29.getAddress());
+            await mv29.connect(vaultOwner).setIsSentinel(await ad29.getAddress(), true);
+            await ad29.connect(vaultOwner).setReceiver(await rv29.getAddress());
+
+            const md29 = encodeMarketData(
+                admin.address, coinAddr29, oracleSigner.address, irmSigner.address,
+                700000000000000000n
+            );
+            await ad29.connect(vaultOwner).registerMarkets(coinAddr29,
+                [{ marketData: md29, adapter: ADAPTER_ADDR_T29 }]);
+            await mv29.connect(vaultOwner).setCap(md29, ABS_CAP_T29, REL_CAP_T29);
+            await mv29.connect(vaultOwner).setAllocation(md29, ALLOC_T29);
+            await rv29.connect(vaultOwner).setMorphoAdapter(await ad29.getAddress());
+        });
+
+        it("T-29: RECOVERY_PENDING (dest=COMPLETE, hold=0) closes as NORMAL after 7-day wait + one stable report", async function () {
+            // Three reports to reach PROTECTED, mirroring T-28's pattern:
+            //   score=1 → WATCH; score=2 → CONFIRMED_DEPEG → protection attempted
+            //     but adapter.criticalThreshold=3 so marketsCapped=0 → FAILED;
+            //   score=3 → new event CONFIRMED_DEPEG → onDepeg succeeds → PROTECTED.
+            await rv29.connect(forwarder).onReport("0x", encodeReport29([coinAddr29], [1], 1));
+            await rv29.connect(forwarder).onReport("0x", encodeReport29([coinAddr29], [2], 2));
+            await rv29.connect(forwarder).onReport("0x", encodeReport29([coinAddr29], [3], 3));
+
+            // Confirm protected: hold acquired
+            expect(await hl29.activeHoldCount(await mv29.getAddress())).to.equal(1n,
+                "hold must be active after depeg");
+
+            // Capture the event id from the live event (created by report 3)
+            const eventId = await er29.getActiveEventId(coinAddr29);
+            expect(eventId).to.not.equal(ethers.ZeroHash, "event must exist");
+
+            // Three stable reports → RECOVERY_PENDING: hold released, dest COMPLETE
+            for (let i = 0; i < STABILITY_T29; i++) {
+                await rv29.connect(forwarder).onReport("0x", encodeReport29([coinAddr29], [0], 0));
+            }
+            expect(await hl29.activeHoldCount(await mv29.getAddress())).to.equal(0n,
+                "hold must be released after stability window");
+
+            // Event is in RECOVERY_PENDING, dest[0]=COMPLETE, cooldown not yet elapsed.
+            let ev = await er29.getDepegEvent(eventId);
+            expect(ev.state).to.equal(5n, "must be in RECOVERY_PENDING (5)");
+            expect(ev.destinations[0].state).to.equal(1n, "dest[0] must be COMPLETE (1)");
+
+            // Advance 7 days — far past both pendingTTL (3600 s) and recoveryCooldown (900 s).
+            // Reset the report timestamp so reports are not rejected as too old.
+            await time.increase(7 * 86400);
+            _ts29 = BigInt(await time.latest()) - 1000n;
+
+            // One more stable report: receiver must NOT enter the frozen branch,
+            // must NOT call destinationCallback (slot already COMPLETE), and must
+            // succeed in finalizeRecovery → NORMAL.
+            await rv29.connect(forwarder).onReport("0x", encodeReport29([coinAddr29], [0], 0));
+
+            ev = await er29.getDepegEvent(eventId);
+            expect(ev.state).to.equal(7n,
+                "event must reach NORMAL (7) — not FAILED (9) or still RECOVERY_PENDING (5)");
+            expect(await er29.getActiveEventId(coinAddr29)).to.equal(
+                ethers.ZeroHash, "activeEventId must be cleared on NORMAL"
+            );
+        });
+    });
 });
