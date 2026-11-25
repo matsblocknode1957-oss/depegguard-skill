@@ -3,6 +3,7 @@
 const { ethers } = require("hardhat");
 const { expect }  = require("chai");
 const { anyValue } = require("@nomicfoundation/hardhat-chai-matchers/withArgs");
+const { time }    = require("@nomicfoundation/hardhat-network-helpers");
 
 const ASSET_A = ethers.keccak256(ethers.toUtf8Bytes("USDC"));
 const ASSET_B = ethers.keccak256(ethers.toUtf8Bytes("USDT"));
@@ -574,5 +575,168 @@ describe("ProtectionHoldLedger", function () {
             await mockVault.unpause();
             expect(await mockVault.paused()).to.equal(false);
         });
+    });
+});
+
+// ── forceReleaseHold: real registry gate (resume lineage) ─────────────────────
+//
+// Uses the full stack (DepegEventRegistry + ProtectionHoldLedger +
+// StableGuardCREReceiver + MockVault + ExposureRegistry) to test forceReleaseHold's
+// ActiveEventExists gate against real state produced by resumeProtectionTracking.
+
+describe("ProtectionHoldLedger — forceReleaseHold: real registry gate", function () {
+    let ledger, eventRegistry, receiver, vault, exposureRegistry;
+    let governance, forwarder, coinA;
+    let holdId;
+
+    const WATCH_THRESHOLD      = 1;
+    const CONFIRMED_THRESHOLD  = 2;
+    const STABILITY_WINDOW     = 3;
+    const EVENT_TTL_SHORT      = 300n;   // 5 min — short so tests can advance past it
+    const PENDING_TTL          = 3600n;
+    const RECOVERY_COOLDOWN    = 900n;
+    const MAX_REPORT_AGE       = 604800n;
+    const LOCAL_CHAIN_SELECTOR = 1n;
+
+    let _ts;
+
+    function encodeReport(coins, signalLevels, compositeScore) {
+        const observedAt = ++_ts;
+        const coder = ethers.AbiCoder.defaultAbiCoder();
+        return coder.encode(
+            ["address[]", "uint256[]", "uint256[]", "uint8[]", "bytes[]", "uint8", "uint8", "uint256"],
+            [
+                coins,
+                coins.map(() => ethers.parseUnits("0.98", 8)),
+                coins.map(() => 200n),
+                signalLevels,
+                coins.map(() => "0x"),
+                compositeScore,
+                1,
+                observedAt,
+            ]
+        );
+    }
+
+    function addrToBytes32(addr) {
+        return ethers.zeroPadValue(addr, 32);
+    }
+
+    beforeEach(async function () {
+        [governance, forwarder, coinA] = await ethers.getSigners();
+        _ts = BigInt((await ethers.provider.getBlock("latest")).timestamp) - 1000n;
+
+        vault = await (await ethers.getContractFactory("MockVault")).deploy();
+
+        ledger = await (await ethers.getContractFactory("ProtectionHoldLedger"))
+            .deploy(governance.address, governance.address);
+
+        exposureRegistry = await (await ethers.getContractFactory("ExposureRegistry"))
+            .deploy(governance.address);
+
+        eventRegistry = await (await ethers.getContractFactory("DepegEventRegistry"))
+            .deploy(
+                governance.address,
+                WATCH_THRESHOLD,
+                CONFIRMED_THRESHOLD,
+                STABILITY_WINDOW,
+                EVENT_TTL_SHORT,
+                PENDING_TTL,
+                RECOVERY_COOLDOWN
+            );
+
+        receiver = await (await ethers.getContractFactory("StableGuardCREReceiver"))
+            .deploy(
+                forwarder.address,
+                await exposureRegistry.getAddress(),
+                await eventRegistry.getAddress(),
+                await vault.getAddress(),
+                LOCAL_CHAIN_SELECTOR,
+                await ledger.getAddress(),
+                MAX_REPORT_AGE
+            );
+
+        // Wire
+        await eventRegistry.connect(governance).setHoldLedger(await ledger.getAddress());
+        await eventRegistry.connect(governance).transferController(await receiver.getAddress());
+        await ledger.connect(governance).transferCoordinator(await receiver.getAddress());
+        await exposureRegistry.connect(governance).registerExposure(
+            await vault.getAddress(), addrToBytes32(coinA.address)
+        );
+
+        // Point ledger at real registry (required for forceReleaseHold)
+        await ledger.connect(governance).setEventRegistry(await eventRegistry.getAddress());
+
+        // Drive coinA to PROTECTED → hold acquired, vault paused
+        const rcpt = await (await receiver.connect(forwarder).onReport("0x",
+            encodeReport([coinA.address], [2], 2))).wait();
+        const ev = rcpt.logs
+            .map(l => { try { return ledger.interface.parseLog(l); } catch { return null; } })
+            .find(e => e && e.name === "HoldAcquired");
+        holdId = ev.args.holdId;
+        expect(await ledger.activeHoldCount(await vault.getAddress())).to.equal(1n);
+    });
+
+    // Helper: advance past TTL and trigger EXPIRED + resumeProtectionTracking so a new
+    // PROTECTED event is active for coinA while the original hold still exists.
+    async function driveExpiredThenResume() {
+        await time.increase(Number(EVENT_TTL_SHORT) + 1);
+        // First post-TTL report: G13 fires → EXPIRED; processReport returns old eventId (non-zero)
+        // so the resume block is not entered yet.
+        await receiver.connect(forwarder).onReport("0x",
+            encodeReport([coinA.address], [0], 0));
+        // Second post-TTL report: activeEventId == 0 AND _coinHoldId[coinA] set → resume fires
+        // → new PROTECTED event created.
+        await receiver.connect(forwarder).onReport("0x",
+            encodeReport([coinA.address], [0], 0));
+    }
+
+    it("(a) reverts ActiveEventExists when coin has an active resumed event", async function () {
+        await driveExpiredThenResume();
+
+        const activeId = await eventRegistry.getActiveEventId(coinA.address);
+        expect(activeId).to.not.equal(ethers.ZeroHash,
+            "new PROTECTED event must be active after resume");
+        expect(await ledger.activeHoldCount(await vault.getAddress())).to.equal(1n,
+            "hold must still be active on the resumed event");
+
+        await expect(ledger.connect(governance).forceReleaseHold(holdId))
+            .to.be.revertedWithCustomError(ledger, "ActiveEventExists")
+            .withArgs(coinA.address, activeId);
+    });
+
+    it("(b) reverts HoldAlreadyReleased after resumed event auto-recovers (hold released by normal path)", async function () {
+        await driveExpiredThenResume();
+
+        // Drive STABILITY_WINDOW stable reports on the resumed PROTECTED event → auto-recovery
+        // releases the hold and unpauses the vault via the normal coordinator path.
+        for (let i = 0; i < Number(STABILITY_WINDOW); i++) {
+            await receiver.connect(forwarder).onReport("0x",
+                encodeReport([coinA.address], [0], 0));
+        }
+
+        expect(await ledger.activeHoldCount(await vault.getAddress())).to.equal(0n,
+            "hold must be released by normal recovery path");
+
+        // forceReleaseHold is now moot — hold already inactive
+        await expect(ledger.connect(governance).forceReleaseHold(holdId))
+            .to.be.revertedWithCustomError(ledger, "HoldAlreadyReleased")
+            .withArgs(holdId);
+    });
+
+    it("(c) reverts EventRegistryNotSet when eventRegistry is not configured on the ledger", async function () {
+        const freshLedger = await (await ethers.getContractFactory("ProtectionHoldLedger"))
+            .deploy(governance.address, governance.address);
+        const freshTx = await freshLedger.connect(governance).acquire(
+            await vault.getAddress(), ethers.id("root-c"), ethers.id("asset-c"), 0
+        );
+        const freshReceipt = await freshTx.wait();
+        const freshEv = freshReceipt.logs
+            .map(l => { try { return freshLedger.interface.parseLog(l); } catch { return null; } })
+            .find(e => e && e.name === "HoldAcquired");
+        const freshHoldId = freshEv.args.holdId;
+
+        await expect(freshLedger.connect(governance).forceReleaseHold(freshHoldId))
+            .to.be.revertedWithCustomError(freshLedger, "EventRegistryNotSet");
     });
 });

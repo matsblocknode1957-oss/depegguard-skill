@@ -9,6 +9,10 @@ interface IDepegEventRegistry {
     /// @notice Returns the State uint8 of the given event (see DepegEventRegistry.State enum).
     ///         Returns 0 (WATCH) for unknown eventIds — which is non-terminal and safe.
     function getEventState(bytes32 eventId) external view returns (uint8);
+    /// @notice Returns the coin address associated with the given event.
+    function getEventCoin(bytes32 eventId) external view returns (address);
+    /// @notice Returns the currently active (non-terminal) event ID for a coin, or bytes32(0) if none.
+    function getActiveEventId(address coin) external view returns (bytes32);
 }
 
 /// @notice Per-vault freeze behaviour required by each hold.
@@ -110,6 +114,7 @@ contract ProtectionHoldLedger {
     error NoActiveHolds(address vault);
     error EventRegistryNotSet();
     error EventNotTerminal(bytes32 rootIncidentId, uint8 state);
+    error ActiveEventExists(address coin, bytes32 activeEventId);
 
     // ── Constructor ───────────────────────────────────────────────────────────
 
@@ -263,17 +268,30 @@ contract ProtectionHoldLedger {
     ///         depeg event has reached a terminal state (NORMAL/EXPIRED/FAILED/SUPERSEDED).
     ///         Requires eventRegistry to be set via setEventRegistry first.
     ///
-    ///         Safety gate: reverts with EventNotTerminal if the linked event is still
-    ///         in an active state (state < 7), preventing governance from unfreezing a
-    ///         vault during an ongoing depeg.
+    ///         Safety gates:
+    ///           - EventNotTerminal: the linked event is still active (state < 7).
+    ///           - ActiveEventExists: the coin has an active resumed event (created by
+    ///             resumeProtectionTracking after the root event expired); releasing mid-
+    ///             depeg via the resume lineage is blocked even though the root event's
+    ///             state is terminal.
+    ///
+    ///         IMPORTANT: this function clears the ledger hold only. The vault owner
+    ///         must still unpause the vault and restore any caps (e.g. Morpho market caps)
+    ///         separately. The registry gate is an operational safety rail; it is not a
+    ///         defence against malicious governance — governance can also rotate the
+    ///         coordinator or swap the event registry.
     function forceReleaseHold(bytes32 holdId) external {
         if (msg.sender != governance) revert Unauthorized();
         if (eventRegistry == address(0)) revert EventRegistryNotSet();
         ProtectionHold storage h = holds[holdId];
         if (h.vault == address(0)) revert HoldNotFound(holdId);
         if (!h.active)             revert HoldAlreadyReleased(holdId);
-        uint8 state = IDepegEventRegistry(eventRegistry).getEventState(h.rootIncidentId);
+        IDepegEventRegistry reg = IDepegEventRegistry(eventRegistry);
+        uint8 state = reg.getEventState(h.rootIncidentId);
         if (state < TERMINAL_THRESHOLD) revert EventNotTerminal(h.rootIncidentId, state);
+        address coin   = reg.getEventCoin(h.rootIncidentId);
+        bytes32 liveId = reg.getActiveEventId(coin);
+        if (liveId != bytes32(0)) revert ActiveEventExists(coin, liveId);
         address vault_ = h.vault;
         _release(holdId);
         emit HoldForceReleased(holdId, vault_, msg.sender);
