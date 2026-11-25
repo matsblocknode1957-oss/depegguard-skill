@@ -6,6 +6,18 @@
 
 ---
 
+> **⚠ WARNING — Never send a report to the old receiver.**
+>
+> On the old buggy code (`vaultFrozen` check inverted), any report to the old
+> receiver while the event is in RECOVERY_PENDING will call `destinationCallback`
+> on the already-COMPLETE destination, G12 fires (pendingTTL elapsed), and the
+> event terminates as **FAILED (9)** — not NORMAL.  Once FAILED, the event cannot
+> be re-opened.  Do not run `cre workflow simulate --broadcast` targeting
+> `arbitrum-demo-morpho-settings` until step A (config update) is done and the
+> `consumerAddress` points to the **new** receiver.
+
+---
+
 ## Background
 
 The on-chain Morpho demo event at `MorphoDepegEventRegistry` has been stuck in
@@ -28,7 +40,7 @@ instead of re-entering `destinationCallback`, which terminates the event as NORM
 | Contracts compiled | `npx hardhat compile` |
 | `stableguard-cre/.env` has `CRE_ETH_PRIVATE_KEY` | (do not open the file; check Arbiscan for deployer balance) |
 | Deployer is `MockMorphoVaultV2.owner()` | Required for 03 and 05 |
-| Deployer is `MorphoDepegEventRegistry` GOVERNANCE_ROLE | Required for 06 |
+| Deployer is `MorphoDepegEventRegistry` GOVERNANCE_ROLE | Required for 06 and 07b/c/d |
 | Deployer is `MorphoHoldLedger.governance()` | Required for 07 |
 | All three are the same address (`0x770825801589815E4B558844199feb878B3d1561`) | ✓ set at original deploy |
 
@@ -42,11 +54,7 @@ Run from project root (`C:\Users\charl\depegguard-skill`) in PowerShell.
 node stableguard-cre/scripts/redeploy-morpho/01-preflight.mjs
 ```
 
-**Success criteria:**
-- All checks show `✓`.
-- `activeHoldCount == 0` (required for step 03 to succeed).
-- Event state == RECOVERY_PENDING (5).
-- Abort if any check fails.
+**Success criteria:** All checks show `✓`. `activeHoldCount == 0`. Event state == 5. Abort if any fail.
 
 ---
 
@@ -56,14 +64,9 @@ node stableguard-cre/scripts/redeploy-morpho/01-preflight.mjs
 node stableguard-cre/scripts/redeploy-morpho/02-deploy-receiver.mjs
 ```
 
-**ONE transaction** (contract deploy).
+ONE transaction (deploy). Writes `deployments/arbitrum-sepolia-demo-v2.json`.
 
-**Success criteria:**
-- Prints `✓ New MorphoCREReceiver deployed: 0x…`.
-- File `deployments/arbitrum-sepolia-demo-v2.json` created with new address.
-
-**On failure:** safe to re-run; each run deploys a fresh contract. The old receiver
-is unaffected until steps 05–07 execute.
+**Success criteria:** Prints new address. `arbitrum-sepolia-demo-v2.json` created.
 
 ---
 
@@ -73,12 +76,7 @@ is unaffected until steps 05–07 execute.
 node stableguard-cre/scripts/redeploy-morpho/03-set-morpho-adapter.mjs
 ```
 
-**ONE transaction** (`newReceiver.setMorphoAdapter(adapter)`).
-
-Auth: deployer == `MockMorphoVaultV2.owner()`.  
-Guard: `activeHoldCount(vault) == 0` (confirmed by step 0).
-
-**Success criteria:** Prints `✓ setMorphoAdapter complete`.
+ONE transaction (`newReceiver.setMorphoAdapter(adapter)`). Auth: `MockMorphoVaultV2.owner()`.
 
 ---
 
@@ -88,10 +86,7 @@ Guard: `activeHoldCount(vault) == 0` (confirmed by step 0).
 node stableguard-cre/scripts/redeploy-morpho/04-set-workflow-guards.mjs
 ```
 
-**Zero transactions** if both guards are zero (expected for the demo receiver).
-
-**Success criteria:** Prints `✓ 04-set-workflow-guards complete (no-op)` if demo,
-or prints tx hashes if guards were non-zero.
+Zero transactions for the demo (both guards are zero). Prints no-op message.
 
 ---
 
@@ -101,14 +96,7 @@ or prints tx hashes if guards were non-zero.
 node stableguard-cre/scripts/redeploy-morpho/05-adapter-set-receiver.mjs
 ```
 
-**ONE transaction** (`adapter.setReceiver(newReceiver)`).
-
-Auth: deployer == `MockMorphoVaultV2.owner()`.
-
-After this call: the old receiver can no longer drive `adapter.onDepeg()` / `onRecovery()`.  
-The new receiver is now the only valid caller for the adapter.
-
-**Success criteria:** Prints `✓ adapter now points to new receiver`.
+ONE transaction (`adapter.setReceiver(newReceiver)`). After this: old receiver can no longer drive `adapter.onDepeg()`.
 
 ---
 
@@ -118,14 +106,7 @@ The new receiver is now the only valid caller for the adapter.
 node stableguard-cre/scripts/redeploy-morpho/06-registry-transfer-controller.mjs
 ```
 
-**ONE transaction** (`eventRegistry.transferController(newReceiver)`).
-
-Auth: deployer holds GOVERNANCE_ROLE on `MorphoDepegEventRegistry`.
-
-Grants REPORTER_ROLE + ACTION_ROLE + PAUSE_COORDINATOR_ROLE to new receiver.
-Does **not** revoke old receiver's roles — do that in the post-deploy cleanup below.
-
-**Success criteria:** Prints `✓ New receiver now holds REPORTER_ROLE + ACTION_ROLE + PAUSE_COORDINATOR_ROLE`.
+ONE transaction (`eventRegistry.transferController(newReceiver)`). Grants REPORTER + ACTION + PAUSE_COORDINATOR to new receiver. Old receiver roles are NOT yet revoked.
 
 ---
 
@@ -135,68 +116,79 @@ Does **not** revoke old receiver's roles — do that in the post-deploy cleanup 
 node stableguard-cre/scripts/redeploy-morpho/07-ledger-force-transfer-coordinator.mjs
 ```
 
-**ONE transaction** (`holdLedger.forceTransferCoordinator(newReceiver)`).
-
-Auth: deployer == `MorphoHoldLedger.governance()`.  
-Uses the emergency governance path because the current coordinator is the old receiver
-contract, which has no method to call `transferCoordinator()` itself.
-
-After this call: the old receiver can no longer acquire or release holds.
-
-**Success criteria:** Prints `✓ MorphoHoldLedger coordinator is now the new receiver`.
+ONE transaction (`holdLedger.forceTransferCoordinator(newReceiver)`). Uses governance emergency path.
 
 ---
 
-## Step 7 — Verify  ← switchover complete
+## Step 7 — Revoke old receiver registry roles (3 × 1 transaction)
+
+Each script refuses to run unless step 06 is complete (guards against running out of order).
+
+```powershell
+node stableguard-cre/scripts/redeploy-morpho/07b-revoke-old-receiver.mjs
+node stableguard-cre/scripts/redeploy-morpho/07c-revoke-old-receiver.mjs
+node stableguard-cre/scripts/redeploy-morpho/07d-revoke-old-receiver.mjs
+```
+
+| Script | Role revoked |
+|---|---|
+| `07b` | `REPORTER_ROLE` |
+| `07c` | `ACTION_ROLE` |
+| `07d` | `PAUSE_COORDINATOR_ROLE` |
+
+After all three: old receiver has no roles on `MorphoDepegEventRegistry`.
+
+---
+
+## Step 8 — Verify  ← switchover complete
 
 ```powershell
 node stableguard-cre/scripts/redeploy-morpho/08-verify.mjs
 ```
 
-**No transactions** (read-only).
+No transactions (read-only). Asserts: all pointers → new receiver; old receiver has no roles; event still state 5.
 
-**Success criteria:** All `✓` checks. Event still state 5 (RECOVERY_PENDING) — it
-will close to NORMAL on the next stable report.
+**Success criteria:** All `✓`.
 
 ---
 
-## Post-deploy cleanup (manual)
+## Post-deploy — configs to update
 
-### A. Revoke old receiver registry roles
-
-The old `MorphoCREReceiver` (`0x9E44d655c8958Cbb080030047948BA2857b10458`) still holds
-REPORTER_ROLE, ACTION_ROLE, and PAUSE_COORDINATOR_ROLE on `MorphoDepegEventRegistry`.
-These are orphan roles — the old receiver no longer participates — but revoke them
-to maintain least-privilege:
-
-Use Arbiscan write tab on `MorphoDepegEventRegistry`
-(`0x7fC227856Ca02DF2B27aAAab2e709104e6b18385`) with the deployer wallet:
-
-```
-revokeRole(bytes32 role, address account)
-  role    = keccak256("REPORTER_ROLE")          0x…
-  account = 0x9E44d655c8958Cbb080030047948BA2857b10458
-```
-
-Repeat for `ACTION_ROLE` and `PAUSE_COORDINATOR_ROLE`.
-
-### B. Update `config.arbitrum-demo-morpho.json`
+### A. Update `config.arbitrum-demo-morpho.json`
 
 ```json
 "consumerAddress": "<new MorphoCREReceiver address from arbitrum-sepolia-demo-v2.json>"
 ```
 
-### C. Update `deployments/arbitrum-sepolia-demo.json`
+File: `stableguard-cre/depeg-monitor/config.arbitrum-demo-morpho.json`
+
+**Do this before running any `cre workflow simulate --broadcast` for the Morpho target.**
+
+### B. Update `deployments/arbitrum-sepolia-demo.json`
 
 Set `contracts.MorphoCREReceiver` to the new address.
+
+### C. Update `stableguard-monitor/.env`
+
+File: `C:\Users\charl\stableguard-monitor\.env`
+
+The old receiver address is stored in `MORPHO_RECEIVER_ADDRESS`. After the redeploy,
+update it to point at the new receiver so the monitor watches the correct contract:
+
+```
+MORPHO_RECEIVER_ADDRESS=<new MorphoCREReceiver address>
+```
+
+The old address (`0x9E44d655c8958Cbb080030047948BA2857b10458`) does not appear in any
+other file in `stableguard-monitor/` — only the `.env` needs updating.
 
 ---
 
 ## Final step — Close the stuck event
 
-Send one stable report to the new receiver. This triggers `processReport` → score 0 →
-`finalizeRecovery` eligible (all destinations COMPLETE, cooldown long elapsed with
-the fixed `vaultFrozen` check) → event terminates as NORMAL (7).
+Send one stable report to the new receiver.  With the fixed `vaultFrozen` check, the
+receiver calls `finalizeRecovery` (all destinations COMPLETE, cooldown long elapsed)
+→ event terminates as NORMAL (7).
 
 ```powershell
 Set-Location stableguard-cre
@@ -205,16 +197,67 @@ Set-Location ..
 ```
 
 **Expected Arbiscan events on `MorphoDepegEventRegistry`:**
-- `EventTerminated(eventId, coin, terminal=7)` — event is now NORMAL.
+- `EventTerminated(eventId, coin, terminal=7)` — event is NORMAL.
 - `MorphoRecoverySignalled` on `MorphoSentinelAdapter`.
 
-**Verify:**
+**Verify the old event is NORMAL (7):**
 
 ```powershell
 node stableguard-cre/scripts/redeploy-morpho/08-verify.mjs
 ```
 
-`getActiveEventId(USDC)` should return `bytes32(0)` (event closed → no active event).
+`getActiveEventId(USDC)` should return `bytes32(0)` — event closed, no active event.
+
+---
+
+## Full step list (commands only)
+
+```powershell
+# 0. Pre-flight
+node stableguard-cre/scripts/redeploy-morpho/01-preflight.mjs
+
+# 1. Deploy
+node stableguard-cre/scripts/redeploy-morpho/02-deploy-receiver.mjs
+
+# 2. Wire adapter
+node stableguard-cre/scripts/redeploy-morpho/03-set-morpho-adapter.mjs
+
+# 3. Copy workflow guards (no-op for demo)
+node stableguard-cre/scripts/redeploy-morpho/04-set-workflow-guards.mjs
+
+# 4. Switchover: adapter
+node stableguard-cre/scripts/redeploy-morpho/05-adapter-set-receiver.mjs
+
+# 5. Switchover: registry roles
+node stableguard-cre/scripts/redeploy-morpho/06-registry-transfer-controller.mjs
+
+# 6. Switchover: ledger coordinator
+node stableguard-cre/scripts/redeploy-morpho/07-ledger-force-transfer-coordinator.mjs
+
+# 7. Revoke old receiver roles
+node stableguard-cre/scripts/redeploy-morpho/07b-revoke-old-receiver.mjs
+node stableguard-cre/scripts/redeploy-morpho/07c-revoke-old-receiver.mjs
+node stableguard-cre/scripts/redeploy-morpho/07d-revoke-old-receiver.mjs
+
+# 8. Verify (all pointers + no old-receiver roles + event still state 5)
+node stableguard-cre/scripts/redeploy-morpho/08-verify.mjs
+
+# A. Update config (BEFORE sending any report)
+# Edit stableguard-cre/depeg-monitor/config.arbitrum-demo-morpho.json
+#   consumerAddress → new receiver address from deployments/arbitrum-sepolia-demo-v2.json
+# Edit deployments/arbitrum-sepolia-demo.json
+#   contracts.MorphoCREReceiver → new receiver address
+# Edit C:\Users\charl\stableguard-monitor\.env
+#   MORPHO_RECEIVER_ADDRESS → new receiver address
+
+# B. Close the stuck event (one stable report → NORMAL)
+Set-Location stableguard-cre
+cre workflow simulate depeg-monitor --target=arbitrum-demo-morpho-settings --broadcast
+Set-Location ..
+
+# C. Final verify (event should be NORMAL / no active event)
+node stableguard-cre/scripts/redeploy-morpho/08-verify.mjs
+```
 
 ---
 

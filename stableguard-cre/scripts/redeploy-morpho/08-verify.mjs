@@ -120,16 +120,19 @@ async function main() {
   check("new receiver has PAUSE_COORDINATOR_ROLE",  newHasPause);
   console.log();
 
-  // ── 4. Registry roles — old receiver (should still have them; revoke manually) ──
-  console.log("4. Registry roles — old receiver (should be revoked after verification)");
+  // ── 4. Registry roles — old receiver (must be zero after 07b/c/d) ───────
+  console.log("4. Registry roles — old receiver (must all be false after 07b/c/d)");
   const [oldHasReporter, oldHasAction, oldHasPause] = await Promise.all([
     registry.hasRole(reporterRole, oldReceiverAddr),
     registry.hasRole(actionRole, oldReceiverAddr),
     registry.hasRole(pauseRole, oldReceiverAddr),
   ]);
-  console.log(`     old REPORTER_ROLE:         ${oldHasReporter}  ← revoke after this script`);
-  console.log(`     old ACTION_ROLE:            ${oldHasAction}  ← revoke after this script`);
-  console.log(`     old PAUSE_COORDINATOR_ROLE: ${oldHasPause}  ← revoke after this script`);
+  check("old receiver REPORTER_ROLE == false",          !oldHasReporter, oldHasReporter ? "STILL SET — run 07b" : "cleared");
+  check("old receiver ACTION_ROLE == false",             !oldHasAction,   oldHasAction   ? "STILL SET — run 07c" : "cleared");
+  check("old receiver PAUSE_COORDINATOR_ROLE == false",  !oldHasPause,    oldHasPause    ? "STILL SET — run 07d" : "cleared");
+  if (!oldHasReporter && !oldHasAction && !oldHasPause) {
+    console.log("     old receiver has no roles ✓");
+  }
   console.log();
 
   // ── 5. New receiver internal wiring ──────────────────────────────────────
@@ -180,18 +183,14 @@ async function main() {
   console.log();
   console.log("══ Manual steps remaining ═══════════════════════════════");
   console.log();
-  console.log("A. Revoke old receiver registry roles (PowerShell, from project root):");
-  console.log("   (Use Arbiscan write tab on MorphoDepegEventRegistry, or write a one-off script)");
-  console.log(`   Contract: ${registryAddr}`);
-  console.log(`   revokeRole(REPORTER_ROLE,          ${oldReceiverAddr})`);
-  console.log(`   revokeRole(ACTION_ROLE,             ${oldReceiverAddr})`);
-  console.log(`   revokeRole(PAUSE_COORDINATOR_ROLE,  ${oldReceiverAddr})`);
-  console.log();
-  console.log("B. Update config.arbitrum-demo-morpho.json:");
+  console.log("A. Update config.arbitrum-demo-morpho.json:");
   console.log(`   consumerAddress: "${newReceiverAddr}"`);
   console.log();
-  console.log("C. Update deployments/arbitrum-sepolia-demo.json:");
+  console.log("B. Update deployments/arbitrum-sepolia-demo.json:");
   console.log(`   contracts.MorphoCREReceiver: "${newReceiverAddr}"`);
+  console.log();
+  console.log("C. Update stableguard-monitor MORPHO_RECEIVER_ADDRESS in C:\\Users\\charl\\stableguard-monitor\\.env:");
+  console.log(`   MORPHO_RECEIVER_ADDRESS=${newReceiverAddr}`);
   console.log();
   console.log("D. Send one stable CRE report to the new receiver to close the stuck event:");
   console.log("   Set-Location stableguard-cre");
