@@ -157,6 +157,10 @@ describe("StableGuardCREReceiver", function () {
             await receiver.connect(forwarder).onReport("0x",
                 encodeReport([coinA.address], [0], 0));
 
+            // Hold is still active right after EXPIRED — _terminate does not release holds
+            expect(await holdLedger.activeHoldCount(await vault.getAddress())).to.equal(1n,
+                "hold must still be stranded (count=1) right after EXPIRED — not auto-released");
+
             // Second post-TTL report: processReport returns (bytes32(0), NORMAL) since
             // activeEventId is now cleared; _coinHoldId[coinA] is still set → resume fires
             const tx = await receiver.connect(forwarder).onReport("0x",
@@ -170,10 +174,31 @@ describe("StableGuardCREReceiver", function () {
             expect(resumeFailedEvents.length).to.equal(0,
                 "resumeProtectionTracking should succeed when the hold is still active and lineage is valid");
 
-            // A fresh PROTECTED event is now active for coinA
+            // A fresh PROTECTED event is now active for coinA; hold still active
             const activeId = await eventRegistry.getActiveEventId(coinA.address);
             expect(activeId).to.not.equal(ethers.ZeroHash,
                 "a fresh PROTECTED event should exist after a successful resume");
+            expect(await holdLedger.activeHoldCount(await vault.getAddress())).to.equal(1n,
+                "hold must still be active on the resumed PROTECTED event");
+
+            // Drive STABILITY_WINDOW stable reports to trigger auto-recovery on the new event
+            for (let i = 0; i < Number(STABILITY_WINDOW); i++) {
+                await receiver.connect(forwarder).onReport("0x",
+                    encodeReport([coinA.address], [0], 0));
+            }
+
+            // Auto-recovery fires: vault unpaused, hold released
+            expect(await holdLedger.activeHoldCount(await vault.getAddress())).to.equal(0n,
+                "hold must be released after auto-recovery completes");
+            expect(await vault.paused()).to.equal(false,
+                "vault must be unpaused after auto-recovery");
+
+            // Advance past recoveryCooldown and send one final stable report to close as NORMAL
+            await time.increase(Number(RECOVERY_COOLDOWN) + 1);
+            await receiver.connect(forwarder).onReport("0x",
+                encodeReport([coinA.address], [0], 0));
+            expect(await eventRegistry.getActiveEventId(coinA.address)).to.equal(ethers.ZeroHash,
+                "event should be closed (NORMAL) after full recovery");
         });
     });
 

@@ -895,6 +895,10 @@ contract DepegEventRegistry {
         return _events[eventId].compositeScore;
     }
 
+    function getEventState(bytes32 eventId) external view returns (uint8) {
+        return uint8(_events[eventId].state);
+    }
+
     function getEventCoin(bytes32 eventId) external view returns (address) {
         return _events[eventId].coin;
     }

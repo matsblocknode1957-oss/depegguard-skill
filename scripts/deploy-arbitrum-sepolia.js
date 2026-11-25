@@ -14,7 +14,7 @@ const ARB_SEPOLIA_CHAIN_SELECTOR = 3478487238524512106n;                        
 const WATCH_THRESHOLD     = 1;
 const CONFIRMED_THRESHOLD = 2;
 const STABILITY_WINDOW    = 3;
-const EVENT_TTL           = 86_400;  // 1 day
+const EVENT_TTL           = 604_800; // 7 days
 const PENDING_TTL         =  3_600;  // 1 hour
 const RECOVERY_COOLDOWN   =  1_800;  // 30 min
 

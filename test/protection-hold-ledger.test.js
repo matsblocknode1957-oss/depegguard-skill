@@ -412,4 +412,167 @@ describe("ProtectionHoldLedger", function () {
             expect(await ledger.requiredFreezeMode(vaultB.address)).to.equal(FREEZE_MODE_DEPOSIT_ONLY_FREEZE);
         });
     });
+
+    // ── forceReleaseHold ───────────────────────────────────────────────────────
+
+    describe("forceReleaseHold", function () {
+        let mockReg;
+
+        beforeEach(async function () {
+            const MockRegFactory = await ethers.getContractFactory("MockEventRegistry");
+            mockReg = await MockRegFactory.deploy();
+            await ledger.connect(governance).setEventRegistry(await mockReg.getAddress());
+        });
+
+        it("reverts Unauthorized for non-governance caller", async function () {
+            const holdId = await acquireHold(vaultA);
+            const h = await ledger.holds(holdId);
+            await mockReg.setState(h.rootIncidentId, 8);
+            await expect(ledger.connect(other).forceReleaseHold(holdId))
+                .to.be.revertedWithCustomError(ledger, "Unauthorized");
+        });
+
+        it("reverts Unauthorized for coordinator caller", async function () {
+            const holdId = await acquireHold(vaultA);
+            const h = await ledger.holds(holdId);
+            await mockReg.setState(h.rootIncidentId, 8);
+            await expect(ledger.connect(coordinator).forceReleaseHold(holdId))
+                .to.be.revertedWithCustomError(ledger, "Unauthorized");
+        });
+
+        it("reverts EventRegistryNotSet when eventRegistry is not configured", async function () {
+            const Factory = await ethers.getContractFactory("ProtectionHoldLedger");
+            const freshLedger = await Factory.deploy(governance.address, coordinator.address);
+            const tx = await freshLedger.connect(coordinator).acquire(
+                vaultA.address, ROOT_A, ASSET_A, FREEZE_MODE_FULL_FREEZE
+            );
+            const receipt = await tx.wait();
+            const parsed = receipt.logs
+                .map(l => { try { return freshLedger.interface.parseLog(l); } catch { return null; } })
+                .find(e => e && e.name === "HoldAcquired");
+            const holdId = parsed.args.holdId;
+            await expect(freshLedger.connect(governance).forceReleaseHold(holdId))
+                .to.be.revertedWithCustomError(freshLedger, "EventRegistryNotSet");
+        });
+
+        it("reverts EventNotTerminal when event is RECOVERY_PENDING (state 5)", async function () {
+            const holdId = await acquireHold(vaultA);
+            const h = await ledger.holds(holdId);
+            await mockReg.setState(h.rootIncidentId, 5);
+            await expect(ledger.connect(governance).forceReleaseHold(holdId))
+                .to.be.revertedWithCustomError(ledger, "EventNotTerminal")
+                .withArgs(h.rootIncidentId, 5);
+        });
+
+        it("reverts EventNotTerminal for every active state (0–6)", async function () {
+            for (let s = 0; s <= 6; s++) {
+                const root = ethers.id(`root-state-${s}`);
+                const holdId = await acquireHold(vaultA, root, ASSET_A);
+                const h = await ledger.holds(holdId);
+                await mockReg.setState(h.rootIncidentId, s);
+                await expect(ledger.connect(governance).forceReleaseHold(holdId))
+                    .to.be.revertedWithCustomError(ledger, "EventNotTerminal");
+                await ledger.connect(coordinator).release(holdId);
+            }
+        });
+
+        it("succeeds when event is EXPIRED (state 8) — hold marked inactive", async function () {
+            const holdId = await acquireHold(vaultA);
+            const h = await ledger.holds(holdId);
+            await mockReg.setState(h.rootIncidentId, 8);
+            await ledger.connect(governance).forceReleaseHold(holdId);
+            expect((await ledger.holds(holdId)).active).to.equal(false);
+        });
+
+        it("succeeds when event is FAILED (state 9)", async function () {
+            const holdId = await acquireHold(vaultA);
+            const h = await ledger.holds(holdId);
+            await mockReg.setState(h.rootIncidentId, 9);
+            await ledger.connect(governance).forceReleaseHold(holdId);
+            expect((await ledger.holds(holdId)).active).to.equal(false);
+        });
+
+        it("succeeds when event is NORMAL (state 7)", async function () {
+            const holdId = await acquireHold(vaultA);
+            const h = await ledger.holds(holdId);
+            await mockReg.setState(h.rootIncidentId, 7);
+            await ledger.connect(governance).forceReleaseHold(holdId);
+            expect((await ledger.holds(holdId)).active).to.equal(false);
+        });
+
+        it("activeHoldCount drops to 0 after forceReleaseHold", async function () {
+            const holdId = await acquireHold(vaultA);
+            const h = await ledger.holds(holdId);
+            await mockReg.setState(h.rootIncidentId, 8);
+            expect(await ledger.activeHoldCount(vaultA.address)).to.equal(1);
+            await ledger.connect(governance).forceReleaseHold(holdId);
+            expect(await ledger.activeHoldCount(vaultA.address)).to.equal(0);
+        });
+
+        it("emits HoldForceReleased(holdId, vault, caller)", async function () {
+            const holdId = await acquireHold(vaultA);
+            const h = await ledger.holds(holdId);
+            await mockReg.setState(h.rootIncidentId, 8);
+            await expect(ledger.connect(governance).forceReleaseHold(holdId))
+                .to.emit(ledger, "HoldForceReleased")
+                .withArgs(holdId, vaultA.address, governance.address);
+        });
+
+        it("reverts HoldAlreadyReleased on second call", async function () {
+            const holdId = await acquireHold(vaultA);
+            const h = await ledger.holds(holdId);
+            await mockReg.setState(h.rootIncidentId, 8);
+            await ledger.connect(governance).forceReleaseHold(holdId);
+            await expect(ledger.connect(governance).forceReleaseHold(holdId))
+                .to.be.revertedWithCustomError(ledger, "HoldAlreadyReleased");
+        });
+    });
+
+    // ── forceReleaseHold — integration: stranded hold from expired event ────────
+
+    describe("forceReleaseHold — integration: stranded hold from expired event", function () {
+        it("governance releases a stranded hold with no subsequent report, restoring vault caps", async function () {
+            // 1. Deploy a MockVault; coordinator acquires a hold (simulating a depeg freeze)
+            const MockVaultFactory = await ethers.getContractFactory("MockVault");
+            const mockVault = await MockVaultFactory.deploy();
+            const mockVaultAddr = await mockVault.getAddress();
+
+            const tx = await ledger.connect(coordinator).acquire(
+                mockVaultAddr, ROOT_A, ASSET_A, FREEZE_MODE_FULL_FREEZE
+            );
+            const receipt = await tx.wait();
+            const parsed = receipt.logs
+                .map(l => { try { return ledger.interface.parseLog(l); } catch { return null; } })
+                .find(e => e && e.name === "HoldAcquired");
+            const holdId = parsed.args.holdId;
+
+            await mockVault.pause(); // simulate receiver physically pausing the vault
+            expect(await ledger.activeHoldCount(mockVaultAddr)).to.equal(1);
+            expect(await mockVault.paused()).to.equal(true);
+
+            // 2. Event expires (G13 fires) — hold is now stranded; no CRE report will arrive
+            const MockRegFactory = await ethers.getContractFactory("MockEventRegistry");
+            const mockReg = await MockRegFactory.deploy();
+            await ledger.connect(governance).setEventRegistry(await mockReg.getAddress());
+            const h = await ledger.holds(holdId);
+            await mockReg.setState(h.rootIncidentId, 8); // EXPIRED
+
+            // 3. Governance breaks the deadlock via forceReleaseHold
+            await expect(ledger.connect(governance).forceReleaseHold(holdId))
+                .to.emit(ledger, "HoldForceReleased")
+                .withArgs(holdId, mockVaultAddr, governance.address);
+
+            // 4. Ledger hold count is 0 — vault is logically released
+            expect(await ledger.activeHoldCount(mockVaultAddr)).to.equal(0);
+            expect((await ledger.holds(holdId)).active).to.equal(false);
+
+            // 5. requiredFreezeMode now reverts NoActiveHolds — vault caps are restored
+            await expect(ledger.requiredFreezeMode(mockVaultAddr))
+                .to.be.revertedWithCustomError(ledger, "NoActiveHolds");
+
+            // 6. Vault governance can now physically unfreeze the vault
+            await mockVault.unpause();
+            expect(await mockVault.paused()).to.equal(false);
+        });
+    });
 });

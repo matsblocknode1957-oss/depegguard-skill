@@ -5,6 +5,12 @@ interface IAccessControl {
     function hasRole(bytes32 role, address account) external view returns (bool);
 }
 
+interface IDepegEventRegistry {
+    /// @notice Returns the State uint8 of the given event (see DepegEventRegistry.State enum).
+    ///         Returns 0 (WATCH) for unknown eventIds — which is non-terminal and safe.
+    function getEventState(bytes32 eventId) external view returns (uint8);
+}
+
 /// @notice Per-vault freeze behaviour required by each hold.
 ///         FULL_FREEZE         — block deposits AND withdrawals.
 ///         DEPOSIT_ONLY_FREEZE — block new deposits only; leave withdrawals open.
@@ -42,8 +48,16 @@ contract ProtectionHoldLedger {
 
     bytes32 public constant GOVERNANCE_ROLE = keccak256("GOVERNANCE_ROLE");
 
+    /// @dev First terminal State value (State.NORMAL == 7); states >= this are terminal.
+    uint8 private constant TERMINAL_THRESHOLD = 7;
+
     address public governance;
     address public coordinator;
+
+    /// @notice Optional: address of the DepegEventRegistry consulted by forceReleaseHold.
+    ///         Must expose getEventState(bytes32) external view returns (uint8).
+    ///         Set by governance via setEventRegistry; required before forceReleaseHold.
+    address public eventRegistry;
 
     // vault → CustomerOverrideModule approved by that vault's governance
     mapping(address => address) public vaultApprovedModule;
@@ -76,8 +90,14 @@ contract ProtectionHoldLedger {
         address         vault,
         bool            vaultFullyReleased
     );
+    event HoldForceReleased(
+        bytes32 indexed holdId,
+        address         vault,
+        address         caller
+    );
     event CoordinatorTransferred(address indexed oldCoordinator, address indexed newCoordinator);
     event GovernanceTransferred(address indexed oldGovernance, address indexed newGovernance);
+    event EventRegistrySet(address indexed previous, address indexed next);
     event VaultModuleApproved(address indexed vault, address indexed module);
     event VaultModuleRevoked(address indexed vault, address indexed previousModule);
 
@@ -88,6 +108,8 @@ contract ProtectionHoldLedger {
     error HoldNotFound(bytes32 holdId);
     error HoldAlreadyReleased(bytes32 holdId);
     error NoActiveHolds(address vault);
+    error EventRegistryNotSet();
+    error EventNotTerminal(bytes32 rootIncidentId, uint8 state);
 
     // ── Constructor ───────────────────────────────────────────────────────────
 
@@ -149,6 +171,18 @@ contract ProtectionHoldLedger {
         emit CoordinatorTransferred(old, newCoordinator);
     }
 
+    // ── setEventRegistry ──────────────────────────────────────────────────────
+
+    /// @notice Point the ledger at a DepegEventRegistry so forceReleaseHold can
+    ///         confirm the linked event is terminal before releasing a stranded hold.
+    function setEventRegistry(address newEventRegistry) external {
+        if (msg.sender != governance) revert Unauthorized();
+        if (newEventRegistry == address(0)) revert ZeroAddress();
+        address old = eventRegistry;
+        eventRegistry = newEventRegistry;
+        emit EventRegistrySet(old, newEventRegistry);
+    }
+
     // ── acquire ───────────────────────────────────────────────────────────────
 
     /// @notice Register a new protection hold for a vault.
@@ -188,16 +222,9 @@ contract ProtectionHoldLedger {
     ///         remaining holds allow a downgrade (e.g. FULL_FREEZE → DEPOSIT_ONLY).
     function release(bytes32 holdId) external returns (bool vaultFullyReleased) {
         if (msg.sender != coordinator) revert Unauthorized();
-
-        ProtectionHold storage h = holds[holdId];
-        if (h.vault == address(0)) revert HoldNotFound(holdId);
-        if (!h.active)             revert HoldAlreadyReleased(holdId);
-
-        h.active = false;
-        if (h.requiredMode == FreezeMode.FULL_FREEZE) fullFreezeHoldCount[h.vault]--;
-        activeHoldCount[h.vault]--;
-        vaultFullyReleased = activeHoldCount[h.vault] == 0;
-        emit HoldReleased(holdId, h.vault, vaultFullyReleased);
+        address vault_;
+        (vault_, vaultFullyReleased) = _release(holdId);
+        emit HoldReleased(holdId, vault_, vaultFullyReleased);
     }
 
     // ── approveVaultModule ────────────────────────────────────────────────────
@@ -225,12 +252,46 @@ contract ProtectionHoldLedger {
         ProtectionHold storage h = holds[holdId];
         if (h.vault == address(0)) revert HoldNotFound(holdId);
         if (msg.sender != vaultApprovedModule[h.vault]) revert Unauthorized();
-        if (!h.active)             revert HoldAlreadyReleased(holdId);
+        address vault_;
+        (vault_, vaultFullyReleased) = _release(holdId);
+        emit HoldReleasedByOverride(holdId, vault_, vaultFullyReleased);
+    }
 
+    // ── forceReleaseHold ──────────────────────────────────────────────────────
+
+    /// @notice Emergency: governance releases a stranded hold after the linked
+    ///         depeg event has reached a terminal state (NORMAL/EXPIRED/FAILED/SUPERSEDED).
+    ///         Requires eventRegistry to be set via setEventRegistry first.
+    ///
+    ///         Safety gate: reverts with EventNotTerminal if the linked event is still
+    ///         in an active state (state < 7), preventing governance from unfreezing a
+    ///         vault during an ongoing depeg.
+    function forceReleaseHold(bytes32 holdId) external {
+        if (msg.sender != governance) revert Unauthorized();
+        if (eventRegistry == address(0)) revert EventRegistryNotSet();
+        ProtectionHold storage h = holds[holdId];
+        if (h.vault == address(0)) revert HoldNotFound(holdId);
+        if (!h.active)             revert HoldAlreadyReleased(holdId);
+        uint8 state = IDepegEventRegistry(eventRegistry).getEventState(h.rootIncidentId);
+        if (state < TERMINAL_THRESHOLD) revert EventNotTerminal(h.rootIncidentId, state);
+        address vault_ = h.vault;
+        _release(holdId);
+        emit HoldForceReleased(holdId, vault_, msg.sender);
+    }
+
+    // ── _release ──────────────────────────────────────────────────────────────
+
+    /// @dev Shared release logic used by release(), releaseByOverride(), and forceReleaseHold().
+    ///      Validates the hold exists and is active, updates ledger state, and returns
+    ///      the vault address and whether all holds on that vault are now released.
+    function _release(bytes32 holdId) private returns (address vault_, bool vaultFullyReleased) {
+        ProtectionHold storage h = holds[holdId];
+        if (h.vault == address(0)) revert HoldNotFound(holdId);
+        if (!h.active)             revert HoldAlreadyReleased(holdId);
+        vault_ = h.vault;
         h.active = false;
-        if (h.requiredMode == FreezeMode.FULL_FREEZE) fullFreezeHoldCount[h.vault]--;
-        activeHoldCount[h.vault]--;
-        vaultFullyReleased = activeHoldCount[h.vault] == 0;
-        emit HoldReleasedByOverride(holdId, h.vault, vaultFullyReleased);
+        if (h.requiredMode == FreezeMode.FULL_FREEZE) fullFreezeHoldCount[vault_]--;
+        activeHoldCount[vault_]--;
+        vaultFullyReleased = activeHoldCount[vault_] == 0;
     }
 }
