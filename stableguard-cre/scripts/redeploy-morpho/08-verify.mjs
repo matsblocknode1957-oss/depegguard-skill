@@ -1,14 +1,10 @@
 /**
  * 08-verify.mjs  —  Read-only post-deploy verification.
  *
- * Confirms every pointer now resolves to the new MorphoCREReceiver and that the
- * stuck RECOVERY_PENDING event is still open (state 5) — it will close to NORMAL
- * on the next stable CRE report to the new receiver.
- *
- * Also prints the commands needed to:
- *   (a) Revoke the old receiver's registry roles (not done by 06, manual step).
- *   (b) Update config.arbitrum-demo-morpho.json and deployments/arbitrum-sepolia-demo.json.
- *   (c) Send one stable report to close the stuck event.
+ * Confirms every pointer resolves to the new MorphoCREReceiver.
+ * Section 6 reads the USDC depeg event state: if no active event, reads the
+ * known event 0x9922b62a…adec directly — passes if NORMAL (7), fails if FAILED (9),
+ * reports EXPIRED (8) or other terminal states for information.
  *
  * Run from project root:
  *   node stableguard-cre/scripts/redeploy-morpho/08-verify.mjs
@@ -66,7 +62,7 @@ async function main() {
 
   const provider = new ethers.JsonRpcProvider(RPC);
 
-  const oldReceiverAddr = demo.contracts.MorphoCREReceiver;
+  const oldReceiverAddr = v2.contracts.MorphoCREReceiverPrev ?? "0x9E44d655c8958Cbb080030047948BA2857b10458";
   const newReceiverAddr = v2.contracts.MorphoCREReceiver;
   const registryAddr    = demo.contracts.MorphoDepegEventRegistry;
   const ledgerAddr      = demo.contracts.MorphoHoldLedger;
@@ -152,20 +148,33 @@ async function main() {
   console.log();
 
   // ── 6. Stuck event state ──────────────────────────────────────────────────
+  const KNOWN_EVENT_ID = "0x9922b62a0cfdfff72b47488d54e5494f6daecde50606edb51f855f728e96adec";
   console.log("6. USDC depeg event state");
-  const eventId = await registry.getActiveEventId(COIN_USDC);
-  if (eventId === ethers.ZeroHash) {
-    console.log("  ⚠  getActiveEventId returned zero — event may have already closed");
-    console.log("     (If the event closed as NORMAL, the redeploy succeeded and no stable report is needed)");
-  } else {
-    console.log(`     eventId: ${eventId}`);
-    const ev = await registry.getDepegEvent(eventId);
+  const activeEventId = await registry.getActiveEventId(COIN_USDC);
+  if (activeEventId !== ethers.ZeroHash) {
+    console.log(`     activeEventId: ${activeEventId}`);
+    const ev = await registry.getDepegEvent(activeEventId);
     const stateName = STATE_NAMES[ev.state] ?? `unknown(${ev.state})`;
     check(
       `event state == RECOVERY_PENDING (5) — will close NORMAL on next stable report`,
       Number(ev.state) === 5,
       `actual = ${ev.state} (${stateName})`
     );
+    console.log(`     recoveryInitiatedAt: ${new Date(Number(ev.recoveryInitiatedAt) * 1000).toISOString()}`);
+    console.log(`     destinations[0].state: ${ev.destinations[0]?.state} (1=COMPLETE expected)`);
+  } else {
+    console.log(`     getActiveEventId returned zero — reading known event directly`);
+    console.log(`     eventId: ${KNOWN_EVENT_ID}`);
+    const ev = await registry.getDepegEvent(KNOWN_EVENT_ID);
+    const stateName = STATE_NAMES[ev.state] ?? `unknown(${ev.state})`;
+    if (Number(ev.state) === 7) {
+      check("known event state == NORMAL (7) — event closed successfully", true, stateName);
+    } else if (Number(ev.state) === 9) {
+      check("known event state == FAILED (9) — event closed with error", false, stateName);
+    } else {
+      console.log(`  ℹ  known event state: ${ev.state} (${stateName}) — terminal, not FAILED`);
+    }
+    console.log(`     createdAt:  ${new Date(Number(ev.createdAt) * 1000).toISOString()}`);
     console.log(`     recoveryInitiatedAt: ${new Date(Number(ev.recoveryInitiatedAt) * 1000).toISOString()}`);
     console.log(`     destinations[0].state: ${ev.destinations[0]?.state} (1=COMPLETE expected)`);
   }
@@ -198,7 +207,7 @@ async function main() {
   console.log("   Set-Location ..");
   console.log("   Then verify event state == NORMAL (7) on Arbiscan:");
   console.log(`   Contract: ${registryAddr}`);
-  console.log(`   getDepegEvent(${eventId ?? "<eventId from above>"}) → state should be 7`);
+  console.log(`   getDepegEvent(${KNOWN_EVENT_ID}) → state should be 7`);
   console.log("══════════════════════════════════════════════════════════");
 }
 
