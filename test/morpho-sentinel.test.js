@@ -701,4 +701,50 @@ describe("StableGuardCREReceiver + MorphoSentinelAdapter integration", function 
         ).to.emit(receiver, "MorphoAdapterSet");
         expect(await receiver.morphoAdapter()).to.equal(await newAdapter.getAddress());
     });
+
+    // ── T-28: inverted activeHoldCount check (fix) ───────────────────────────
+    // Bug: vaultFrozen for Morpho used `activeHoldCount(vault) == 0` instead of `> 0`.
+    // After the hold is released (Cycle 1), _coinHoldId is cleared and activeHoldCount==0,
+    // so vaultFrozen was incorrectly true on Cycle 2.  The receiver entered the retry path
+    // and tried destinationCallback(COMPLETE) on a slot already COMPLETE, emitting
+    // RegistryCallbackFailed on every subsequent report.
+
+    it("T-28 (fix: inverted activeHoldCount check): no RegistryCallbackFailed on second post-recovery report; event reaches NORMAL after cooldown", async function () {
+        // Three reports to reach PROTECTED (caps zeroed, hold acquired)
+        await receiver.connect(forwarder).onReport("0x", encodeReport([coinAddr], [1], 1));
+        await receiver.connect(forwarder).onReport("0x", encodeReport([coinAddr], [2], 2));
+        await receiver.connect(forwarder).onReport("0x", encodeReport([coinAddr], [3], 3));
+
+        expect(await holdLedger.activeHoldCount(await morphoVault.getAddress())).to.equal(1n,
+            "hold must be active after depeg");
+
+        // STABILITY_WINDOW stable reports: the last triggers RECOVERY_PENDING, releases
+        // the hold and fires destinationCallback(COMPLETE) successfully.
+        for (let i = 0; i < STABILITY_WINDOW; i++) {
+            await receiver.connect(forwarder).onReport("0x", encodeReport([coinAddr], [0], 0));
+        }
+        expect(await holdLedger.activeHoldCount(await morphoVault.getAddress())).to.equal(0n,
+            "hold must be released after stability window");
+
+        // Cycle STABILITY_WINDOW+1: second report during RECOVERY_PENDING cooldown.
+        // BUG: vaultFrozen = (_coinHoldId == 0 || activeHoldCount == 0) evaluated true
+        //   because activeHoldCount==0 — entered retry path — destinationCallback(COMPLETE)
+        //   reverted (slot already COMPLETE) — RegistryCallbackFailed emitted.
+        // FIX: vaultFrozen = (_coinHoldId != 0 || activeHoldCount > 0) = false
+        //   — falls into else-if branch — dest already COMPLETE — skips call — no event.
+        const tx = await receiver.connect(forwarder).onReport("0x", encodeReport([coinAddr], [0], 0));
+        const receipt = await tx.wait();
+
+        expect(findEvent(receipt, receiver.interface, "RegistryCallbackFailed").length).to.equal(0,
+            "RegistryCallbackFailed must not fire: inverted activeHoldCount check caused spurious retry");
+
+        // Advance past recovery cooldown; event must reach NORMAL.
+        await time.increase(Number(RECOVERY_COOLDOWN) + 1);
+        await receiver.connect(forwarder).onReport("0x", encodeReport([coinAddr], [0], 0));
+
+        expect(await eventRegistry.getActiveEventId(coinAddr)).to.equal(
+            ethers.ZeroHash,
+            "event must reach NORMAL after cooldown"
+        );
+    });
 });

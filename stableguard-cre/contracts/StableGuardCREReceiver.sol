@@ -445,7 +445,7 @@ contract StableGuardCREReceiver {
                 // Works for both PENDING and HOLD_PAUSED dest states:
                 // HOLD_PAUSED → COMPLETE is a valid destinationCallback transition.
                 bool vaultFrozen = isMorpho
-                    ? (_coinHoldId[coin][vault] != bytes32(0) || holdLedger.activeHoldCount(vault) == 0)
+                    ? (_coinHoldId[coin][vault] != bytes32(0) || holdLedger.activeHoldCount(vault) > 0)
                     : (IPausable(vault).paused() || IPausable(vault).depositsFrozen());
                 if (vaultFrozen && (_coinHoldId[coin][vault] != bytes32(0) || holdLedger.activeHoldCount(vault) == 0)) {
                     bytes32 hId = _coinHoldId[coin][vault];
