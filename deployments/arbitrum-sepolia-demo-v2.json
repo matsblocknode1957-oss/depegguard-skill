@@ -1,0 +1,13 @@
+{
+  "network": "arbitrumSepolia",
+  "redeployedAt": "2026-11-25T16:58:19.305Z",
+  "deployer": "0x770825801589815E4B558844199feb878B3d1561",
+  "fixes": [
+    "279fe9a",
+    "f3720cf"
+  ],
+  "contracts": {
+    "MorphoCREReceiver": "0xB7C7450FB4C3624Ef21054d044B8d208AdE4da6b",
+    "MorphoCREReceiverPrev": "0x9E44d655c8958Cbb080030047948BA2857b10458"
+  }
+}
