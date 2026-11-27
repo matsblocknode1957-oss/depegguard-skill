@@ -493,3 +493,137 @@ Two new contracts and an extended integration test suite (308 total tests, up fr
 `ExposureRegistry` remains under StableGuard admin control — only an address holding `GOVERNANCE_ROLE` on the registry (currently the StableGuard deployment key) can call `registerExposure` or `revokeExposure`. This is intentional: the exposure gate is the last check before a vault hold is acquired, and StableGuard must be able to add or revoke vault coverage without requiring the customer's signature on each change.
 
 Consequence: a Morpho vault integrated via `MorphoSentinelAdapter` is not fully armed until the StableGuard admin completes setup step 7 above. The customer controls steps 1–6 (and their Morpho vault) entirely; step 7 is the one point where StableGuard admin action is required.
+
+---
+
+## 6. Live protection event — 2 Oct 2026
+
+The first successful on-chain protection fired on Arbitrum Sepolia shortly after
+2 Oct 2026 22:14 BST. It is documented in the README (commit `66fdc56`, 4 Oct 2026)
+as the "live protection transaction (simulated 3% USDC depeg, testnet)".
+
+| field | value |
+|---|---|
+| Date | 2026-10-02T21:17:13 UTC (22:17:13 BST) — block 315,108,940 |
+| Network | Arbitrum Sepolia (chain selector `3478487238524512106`, chain ID 421614) |
+| Coin | USDC (`0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d` on Arb Sepolia) |
+| Signal | CRITICAL (level 3) — 300 bps simulated depeg via `stubScenario: "depeg"` in `config.arbitrum-staging.json` |
+| Receiver | `StableGuardCREReceiver` `0xac83a85Ee4dF1FfF44DFdEF055e95Db4886a9aD8` |
+| Vault | `StableGuardVault` `0x86602cDeC52Df65Bc8D66528De429EB11A9E0497` |
+
+**What triggered it:**
+
+The CRE arbitrum-staging workflow (`config.arbitrum-staging.json`, 30-second cron,
+`chainSelectorName: "ethereum-testnet-sepolia-arbitrum-1"`) was running with
+`stubScenario: "depeg"`, which applies `STUB_DEPEG_USDC_OFFSET = −30,000,000,000,000,000`
+raw price units (−300 bps) to USDC on every tick. `classifySignal(300)` returns CRITICAL
+(level 3); with `watchThreshold = 1` and `confirmedThreshold = 2` this reaches
+`CONFIRMED_DEPEG` on the second consecutive tick (~30 s after the first).
+
+The workflow had been deployed to the CRE private registry (commit `c98b52e`, 20:02 BST)
+but was not routing correctly: the previous receiver (`0x8A3De0095Eb8741f89d3a3BF71DEA1d4857a9bbd`)
+was missing `supportsInterface(IReceiver_ID = 0x805f2132)`, causing the Chainlink
+KeystoneForwarder to mark it `invalidReceiver` and skip `onReport()`. Commit `d420a3a`
+(22:03 BST) added ERC-165 support and redeployed the receiver to `0xac83a85...`; commit
+`43d93bc` (22:14 BST) updated both arbitrum workflow configs to point at the new address.
+The first `onReport()` that actually executed was the 30-second tick after 22:14 BST.
+
+**Call sequence (§ 1.2 and `StableGuardCREReceiver` NatSpec):**
+
+**Ticks 1 and 2 (same transaction)** — `EventCreated` and all transitions to PROTECTED fired
+in the single protection tx. This was the first `onReport()` call after the receiver was
+redeployed; `processReport` called `_create()` (→ `State.WATCH`, emits `EventCreated`) and
+then `_applyScoreTransitions` immediately advanced to `CONFIRMED_DEPEG` (score 3 ≥
+`confirmedThreshold` 2) in the same call. There is no separate preceding WATCH tick on-chain.
+
+**The protection tx (22:17:13 BST) — this is the recorded transaction:**
+
+1. `processReport(USDC, 3, evidenceRoot)` — score 3 ≥ `confirmedThreshold` 2 → `CONFIRMED_DEPEG`, emits `EventAdvanced`
+2. `ExposureRegistry.isExposed(vault, usdcKey)` → `true`
+3. `DepegEventRegistry.initiateProtection(eventId, [{localChainSelector, vault}])` → `PROTECTION_PENDING`
+4. `ProtectionHoldLedger.acquire()` at `0xA3175824EEF5964bA5A839CdBc01e6F8F1F3444b` — hold claimed
+5. `StableGuardVault.pause()` at `0x86602cDeC52Df65Bc8D66528De429EB11A9E0497` — vault frozen
+6. `DepegEventRegistry.destinationCallback(eventId, 0, COMPLETE)` → `PROTECTED`
+
+**Transaction hashes:**
+
+| event | tx hash | explorer |
+|---|---|---|
+| Protection (vault paused → PROTECTED) | `0x2bce3db20f25841c7d0570440ffd22e05542842302286da790d6c9591f1cbc6c` | [Arbiscan](https://sepolia.arbiscan.io/tx/0x2bce3db20f25841c7d0570440ffd22e05542842302286da790d6c9591f1cbc6c) |
+| Preceding WATCH tick | None — `EventCreated` fired in the protection tx (no prior tick; see above) | — |
+| Recovery / unpause | No recovery as of 2026-10-17 (block 320,180,853). Vault remains paused. No `VaultUnpaused`, `RecoveryInitiated`, or `HoldReleased` found on-chain. | — |
+
+**All 14 events in the protection tx — decoded from chain:**
+
+| # | contract | event | key args |
+|---|---|---|---|
+| 1 | Receiver | `CoinAlert` | coin=USDC `0xA0b8…eB48`, deviationBps=300, signalLevel=3 |
+| 2 | Receiver | `DepegReport` | compositeScore=3, marketStress=0, observedAt=1790975830 |
+| 3 | Registry | `EventCreated` | eventId=`0xc6e8…f133`, score=3 → WATCH |
+| 4 | Registry | `EventAdvanced` | WATCH → CONFIRMED\_DEPEG |
+| 5 | Registry | `EventAdvanced` | CONFIRMED\_DEPEG → PROTECTION\_PENDING |
+| 6 | Registry | `ProtectionInitiated` | destCount=1 |
+| 7 | Ledger | `HoldAcquired` | holdId=`0x4968…79da`, vault=`0x8660…0497` |
+| 8 | Vault | `VaultPaused` | by=`0xac83…9aD8` (receiver) |
+| 9 | Registry | `DestinationUpdated` | destIndex=0, newState=COMPLETE |
+| 10 | Registry | `EventAdvanced` | PROTECTION\_PENDING → PROTECTED |
+| 11–13 | Receiver | *(3 internal state-storage logs, topic0=`0x8f32c7ab`)* | |
+| 14 | KeystoneForwarder | *(forwarder acknowledgement, topic0=`0x3617b009`)* | |
+
+**Event ID:** `0xc6e8da8f4cd97f7d134f8c2decc525263b761548285c748939fd4fe783aef133`
+
+---
+
+## 7. Recovery rehearsal — 18 Oct 2026
+
+### What was run
+
+A local Hardhat fork of Arbitrum Sepolia was taken at the latest live block
+(~320,435,000–320,442,000 depending on run), and the recovery sequence was
+executed entirely in the fork. **Nothing was sent to the real testnet.**
+The script impersonated the KeystoneForwarder (`0x76c9cf...5E62`) — the only
+address the receiver's `onReport()` gate accepts — and submitted healthy USDC
+reports (USDC +5 bps, USDT −3 bps, DAI +2 bps, USDS +1 bps; all score 0 STABLE).
+
+Script: `scripts/fork-recovery-rehearsal.js`
+Command: `$env:FORK="1"; npx hardhat run scripts/fork-recovery-rehearsal.js --network hardhat`
+Full output saved: `C:\Users\charl\Desktop\recovery-rehearsal.txt`
+
+### Tick-by-tick results
+
+| tick | what happened | key events emitted |
+|------|---------------|--------------------|
+| Pre | Forked from live state: event `0xc6e8…f133` PROTECTED (state=4, G13-expired but lazy), vault paused, activeHoldCount=1, stableCount=0 | — |
+| 1 | First healthy report hits the stale event. G13 lazy expiry fires: event terminated as EXPIRED. `resumeProtectionTracking` is attempted for USDT/DAI/USDS but fails — the known `RecoveryResumeFailed` bug (missing `_coinHoldId != bytes32(0)` guard). Vault stays paused. | `EventTerminated(0xc6e8…, EXPIRED)`, `RecoveryResumeFailed` ×3 |
+| 2 | USDC has no active event and vault is still paused → receiver calls `resumeProtectionTracking`. Succeeds: fresh PROTECTED event `0xc676…c88` created, inheriting the original hold. | `RecoveryTrackingResumed(0xc676…c88)`, `RecoveryResumeFailed` ×3 (USDT/DAI/USDS, harmless) |
+| 3 | Healthy report → stableCount = 1 (1/3 of stabilityWindow). No state change. | `RecoveryResumeFailed` ×3 (harmless) |
+| 4 | Healthy report → stableCount = 2 (2/3). No state change. | `RecoveryResumeFailed` ×3 (harmless) |
+| 5 | Healthy report → stableCount = 3 (3/3). Auto-recovery fires: event advances PARTIALLY_PROTECTED→RECOVERY_PENDING, hold released (activeHoldCount→0), vault unpaused. | `EventAdvanced(…→RECOVERY_PENDING)`, `VaultUnpaused` |
+| 5+cool | Time advanced 1810s past recoveryCooldown (30 min). One more healthy report triggers `finalizeRecovery()`. Event terminates NORMAL. | `EventTerminated(0xc676…, NORMAL)` |
+
+### Final state (fork only)
+
+| field | value |
+|-------|-------|
+| `vault.paused()` | `false` |
+| `activeHoldCount` | 0 |
+| USDC event | no active event (NORMAL reached — terminal) |
+| Total ticks | 6 (5 recovery ticks + 1 post-cooldown finalise tick) |
+
+### Why the live contracts are still paused
+
+The live Arbitrum Sepolia vault (`0x86602c…0497`) remains paused as of
+18 Oct 2026. The CRE workflow (`config.arbitrum-staging.json`) ran for
+approximately 48 minutes after the 2 Oct protection event — from the protection
+tx at 21:17:13 UTC to the last recorded report at 22:05:38 UTC (98 total
+reports, `lastObservedAt = 2026-10-02T22:05:38`). It then stopped, leaving
+the event in PROTECTED state with stableCount = 0 and the vault frozen.
+
+The workflow stopped sending reports at 22:05 UTC on 2 Oct. The CRE Pro trial
+that enabled live workflow deployment was then ended on 3 Oct, so no further
+reports have been delivered.
+
+To recover: the CRE workflow needs to be running again without
+`stubScenario: "depeg"`, which requires CRE deployment access (not currently
+active). This rehearsal confirms that once reports resume, the 6-tick automatic
+sequence completes with no deployer transactions.

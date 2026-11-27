@@ -7,13 +7,6 @@ const MAINNET_RPC_URL     = process.env.MAINNET_RPC_URL     ?? "";
 
 const ARB_SEPOLIA_RPC_URL = "https://sepolia-rollup.arbitrum.io/rpc";
 
-// Fork mode: only enabled when FORK=1 AND MAINNET_RPC_URL is set.
-// Normal test runs (CI, local) must work with no MAINNET_RPC_URL.
-const hardhatNetwork = {};
-if (process.env.FORK === "1" && MAINNET_RPC_URL) {
-    hardhatNetwork.forking = { url: MAINNET_RPC_URL };
-}
-
 /** @type import('hardhat/config').HardhatUserConfig */
 module.exports = {
     solidity: {
@@ -28,7 +21,19 @@ module.exports = {
         },
     },
     networks: {
-        hardhat: hardhatNetwork,
+        hardhat: {
+            forking: {
+                url:     ARB_SEPOLIA_RPC_URL,
+                enabled: process.env.FORK === "1",
+            },
+            chains: {
+                421614: {
+                    hardforkHistory: {
+                        cancun: 0,
+                    },
+                },
+            },
+        },
         sepolia: {
             url:      SEPOLIA_RPC_URL,
             accounts: CRE_ETH_PRIVATE_KEY ? [`0x${CRE_ETH_PRIVATE_KEY}`] : [],
