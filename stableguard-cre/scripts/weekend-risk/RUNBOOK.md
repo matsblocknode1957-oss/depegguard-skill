@@ -99,6 +99,15 @@ node $s/10-wire-exposure-mode.mjs
 ```
 `ExposureRegistry.setFreezeMode(NVDADemoVault, 1)` — withdrawals stay open during depeg.
 
+### Step 10b — Revoke deployer operational roles (1–3 txs)
+```powershell
+node $s/10b-revoke-deployer-roles.mjs
+```
+The constructor grants REPORTER+ACTION+PAUSE_COORDINATOR to the deployer (governance
+address). `transferController` (step 06) grants them to the receiver but does **not**
+revoke from the deployer. This step calls `revokeRole` once per leftover role so the
+deployer retains only GOVERNANCE_ROLE. Skips any role the deployer no longer holds.
+
 ### Step 11 — Verify (read-only)
 ```powershell
 node $s/11-verify.mjs
@@ -169,6 +178,7 @@ node $s/07-wire-ledger-coordinator.mjs
 node $s/08-wire-vault-role.mjs
 node $s/09-wire-exposure-register.mjs
 node $s/10-wire-exposure-mode.mjs
+node $s/10b-revoke-deployer-roles.mjs
 node $s/11-verify.mjs
 node $s/demo-status.js
 ```
