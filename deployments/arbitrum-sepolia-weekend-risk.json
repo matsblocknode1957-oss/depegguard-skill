@@ -1,0 +1,23 @@
+{
+  "network": "arbitrumSepolia",
+  "deployedAt": "2026-11-30T13:40:11.663Z",
+  "deployer": "0x770825801589815E4B558844199feb878B3d1561",
+  "contracts": {
+    "NVDADemoEventRegistry": "0x3B4977c252dEE8c80a5bb872DfBF6DFF20C868bd",
+    "NVDADemoHoldLedger": "0x90f8462Cc22C600131dD777eF62f3582fBaB89a4",
+    "NVDADemoVault": "0xF019A64366981cecC5234e2dFd27AC8B4D977A5b",
+    "NVDADemoReceiver": "0x0a58197964fbEd85613bB056eb5C0FC238aAC8d8"
+  },
+  "params": {
+    "nvdaCoin": "0x000000000000000000000000000000004e564441",
+    "nvdaSym": "0x000000000000000000000000000000000000000000000000000000004e564441",
+    "asset": "0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d",
+    "watchThreshold": 1,
+    "confirmedThreshold": 2,
+    "stabilityWindow": 3,
+    "eventTTL": 86400,
+    "pendingTTL": 300,
+    "recoveryCooldown": 60,
+    "maxReportAge": 3600
+  }
+}
