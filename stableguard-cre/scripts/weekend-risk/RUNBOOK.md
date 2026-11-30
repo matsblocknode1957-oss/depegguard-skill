@@ -130,10 +130,16 @@ node $s/relay-nvda.js
 
 ### Trigger a depeg (simulated, for filming)
 ```powershell
-node $s/relay-nvda.js --simulate DO_NOT_TRUST --send
+node $s/relay-nvda.js --simulate CAUTION --send
 node $s/relay-nvda.js --simulate DO_NOT_TRUST --send
 ```
-Two reports: 1st → WATCH, 2nd → CONFIRMED_DEPEG + vault deposits frozen.
+Two reports: 1st (CAUTION, score=1) → WATCH (score < confirmedThreshold=2, no freeze),
+2nd (DO_NOT_TRUST, score=3) → CONFIRMED_DEPEG + vault deposits frozen.
+
+> **Note:** Sending DO_NOT_TRUST twice is NOT equivalent — the first DO_NOT_TRUST
+> (score=3 ≥ confirmedThreshold=2) jumps directly to CONFIRMED_DEPEG and freezes the
+> vault in a single shot; WATCH is never visible.  Use CAUTION for the first report
+> to show the WATCH state on camera.
 
 ### Trigger recovery (simulated, for filming)
 ```powershell

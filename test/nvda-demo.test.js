@@ -161,6 +161,31 @@ describe("NVDA Demo — detect-to-protect-to-recover (ERC-4626, DEPOSIT_ONLY_FRE
     ).to.be.reverted;
   });
 
+  // ── 2b. Relay arg-order guard ─────────────────────────────────────────────
+  //
+  // MockKeystoneForwarder on-chain passes report(receiver, arg2, arg3, sigs) through
+  // to receiver.onReport(arg2, arg3).  The receiver abi.decodes its SECOND param as
+  // the report payload.  Putting ABI data in arg2 (rawReport slot) and "0x" in arg3
+  // (reportContext slot) therefore leaves report="0x" → abi.decode reverts.
+  // The relay MUST call forwarder.report(receiver, "0x", rawReport, []) so the data
+  // arrives in arg3 and the receiver sees onReport("0x", rawReport).
+
+  it("onReport(rawReport, '0x') reverts — wrong relay arg order", async function () {
+    const rawReport = encodeReport(NVDA_COIN, 1, 1);
+    await expect(
+      receiver.connect(forwarderSigner).onReport(rawReport, "0x")
+    ).to.be.reverted;
+  });
+
+  it("onReport('0x', rawReport) succeeds — correct relay arg order", async function () {
+    const rawReport = encodeReport(NVDA_COIN, 1, 1);
+    await expect(
+      receiver.connect(forwarderSigner).onReport("0x", rawReport)
+    ).to.not.be.reverted;
+    const eventId = await eventReg.getActiveEventId(NVDA_COIN);
+    expect(eventId).to.not.equal(ethers.ZeroHash, "event must be created");
+  });
+
   // ── 3. WATCH state — no freeze ───────────────────────────────────────────
 
   it("1 CRITICAL report opens WATCH event but does not freeze vault", async function () {

@@ -6,8 +6,10 @@
  *   node relay-nvda.js                           dry run (prints report, no tx)
  *   node relay-nvda.js --send                    send once using live /api/check verdict
  *   node relay-nvda.js --simulate DO_NOT_TRUST   dry run, forced verdict
+ *   node relay-nvda.js --simulate CAUTION        dry run, forced verdict (score=1, WATCH only)
  *   node relay-nvda.js --simulate OK             dry run, forced verdict
  *   node relay-nvda.js --simulate DO_NOT_TRUST --send  send once, forced verdict
+ *   node relay-nvda.js --simulate CAUTION --send       send once, forced verdict (score=1, WATCH only)
  *   node relay-nvda.js --simulate OK --send            send once, forced verdict
  *
  * Env vars (from stableguard-cre/.env):
@@ -100,8 +102,8 @@ async function main() {
   const simIdx     = args.indexOf("--simulate");
   const simVerdict = simIdx >= 0 ? args[simIdx + 1]?.toUpperCase() : null;
 
-  if (simVerdict && !["DO_NOT_TRUST", "OK"].includes(simVerdict)) {
-    console.error(`--simulate must be DO_NOT_TRUST or OK. Got: ${simVerdict}`);
+  if (simVerdict && !["DO_NOT_TRUST", "CAUTION", "OK"].includes(simVerdict)) {
+    console.error(`--simulate must be DO_NOT_TRUST, CAUTION, or OK. Got: ${simVerdict}`);
     process.exitCode = 1;
     return;
   }
@@ -191,11 +193,14 @@ async function main() {
   }
 
   // ── Send ───────────────────────────────────────────────────────────────────
-  console.log("Sending via MockKeystoneForwarder.report(receiver, rawReport, '0x', [])...");
+  // MockKeystoneForwarder on-chain passes report(receiver, arg2, arg3, sigs) directly to
+  // receiver.onReport(arg2, arg3). The receiver decodes its SECOND param as the ABI report,
+  // so the ABI-encoded data must go into arg3 (the reportContext slot), not arg2 (rawReport slot).
+  console.log("Sending via MockKeystoneForwarder.report(receiver, '0x', rawReport, [])...");
   if (simVerdict) {
     console.log("*** SIMULATED VERDICT (demo) — sending forced report ***");
   }
-  const tx = await forwarder.report(receiverAddr, rawReport, "0x", []);
+  const tx = await forwarder.report(receiverAddr, "0x", rawReport, []);
   console.log("Tx hash:", tx.hash);
   console.log("Waiting for confirmation...");
   await tx.wait();
