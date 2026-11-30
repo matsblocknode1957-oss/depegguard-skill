@@ -82,12 +82,35 @@ export function initWR(root, deployer) {
   };
 }
 
-/** Abort if addr is in the protected set from arbitrum-sepolia-demo-v2.json */
+/**
+ * Build the set of protected addresses from all three deployment files.
+ * Includes every contract address from arbitrum-sepolia.json,
+ * arbitrum-sepolia-demo.json, and arbitrum-sepolia-demo-v2.json.
+ * ExposureRegistry is excluded (it is a shared call target, not a protected stack contract).
+ * MockKeystoneForwarder lives in params (not contracts) so it is never added.
+ */
+export function buildProtectedSet(root) {
+  const core = JSON.parse(readFileSync(join(root, "deployments", "arbitrum-sepolia.json"), "utf8"));
+  const demo = JSON.parse(readFileSync(join(root, "deployments", "arbitrum-sepolia-demo.json"), "utf8"));
+  const v2   = JSON.parse(readFileSync(join(root, "deployments", "arbitrum-sepolia-demo-v2.json"), "utf8"));
+
+  const addrs = new Set();
+  for (const v of Object.values(core.contracts)) addrs.add(v.toLowerCase());
+  for (const v of Object.values(demo.contracts)) addrs.add(v.toLowerCase());
+  for (const v of Object.values(v2.contracts))   addrs.add(v.toLowerCase());
+
+  // ExposureRegistry is shared and must remain callable (09, 10 wire scripts).
+  addrs.delete(core.contracts.ExposureRegistry.toLowerCase());
+
+  return addrs;
+}
+
+/** Abort if addr is in the protected set (USDC stack + Morpho stack). */
 export function guardTarget(root, addr, label) {
-  const v2 = JSON.parse(readFileSync(join(root, "deployments", "arbitrum-sepolia-demo-v2.json"), "utf8"));
-  const protected_ = new Set(Object.values(v2.contracts).map(a => a.toLowerCase()));
+  const protected_ = buildProtectedSet(root);
   if (protected_.has(addr.toLowerCase())) {
-    console.error(`\nABORT: ${label} (${addr}) is in arbitrum-sepolia-demo-v2.json (Morpho stack).`);
+    console.error(`\nABORT: ${label} (${addr}) is a protected existing-stack address.`);
+    console.error("       Sources: arbitrum-sepolia.json + arbitrum-sepolia-demo*.json");
     console.error("       Refusing to send transactions to protected addresses.");
     process.exit(1);
   }

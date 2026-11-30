@@ -181,6 +181,15 @@ async function main() {
     return;
   }
 
+  // ── Receiver sanity-check ──────────────────────────────────────────────────
+  if (receiverAddr.toLowerCase() !== wr.contracts.NVDADemoReceiver.toLowerCase()) {
+    console.error("\nABORT: receiver address mismatch.");
+    console.error(`  Expected (from JSON): ${wr.contracts.NVDADemoReceiver}`);
+    console.error(`  About to send to:     ${receiverAddr}`);
+    process.exitCode = 1;
+    return;
+  }
+
   // ── Send ───────────────────────────────────────────────────────────────────
   console.log("Sending via MockKeystoneForwarder.report(receiver, rawReport, '0x', [])...");
   if (simVerdict) {

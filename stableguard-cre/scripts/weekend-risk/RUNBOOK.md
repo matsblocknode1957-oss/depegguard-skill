@@ -132,11 +132,21 @@ node $s/relay-nvda.js --simulate OK --send
 node $s/relay-nvda.js --simulate OK --send
 node $s/relay-nvda.js --simulate OK --send
 ```
-Three stable reports: vault unpauses after 3rd. Wait 60s then:
+Three stable reports: vault deposits unfreeze after the 3rd.
+```powershell
+node $s/demo-status.js
+```
+Confirm: vault = OPEN, event state = RECOVERY_PENDING, stableCount = 3/3.
+
+Wait 60 seconds (recoveryCooldown), then send one final OK:
 ```powershell
 node $s/relay-nvda.js --simulate OK --send
 ```
 finalizeRecovery fires → event terminates to NORMAL.
+```powershell
+node $s/demo-status.js
+```
+Confirm: vault = OPEN, no active event (NORMAL terminal state).
 
 ### Live relay (polls every 15 min)
 Set up a setInterval loop or use Railway. The script sends one report per invocation.

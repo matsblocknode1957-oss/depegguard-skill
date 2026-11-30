@@ -1,4 +1,6 @@
 "use strict";
+const fs   = require("fs");
+const path = require("path");
 /**
  * nvda-demo.test.js
  *
@@ -260,4 +262,56 @@ describe("NVDA Demo — detect-to-protect-to-recover (ERC-4626, DEPOSIT_ONLY_FRE
     // Hold released during auto-recovery
     expect(await holdLedger.activeHoldCount(await vault.getAddress())).to.equal(0n);
   });
+});
+
+// ── Guard — protected address set ─────────────────────────────────────────────
+//
+// Duplicates _shared.mjs buildProtectedSet logic without ESM import.
+
+describe("Guard — buildProtectedSet covers all existing stacks", function () {
+  const ROOT = path.resolve(__dirname, "..");
+
+  function buildProtectedSet() {
+    const core = JSON.parse(fs.readFileSync(path.join(ROOT, "deployments", "arbitrum-sepolia.json"), "utf8"));
+    const demo = JSON.parse(fs.readFileSync(path.join(ROOT, "deployments", "arbitrum-sepolia-demo.json"), "utf8"));
+    const v2   = JSON.parse(fs.readFileSync(path.join(ROOT, "deployments", "arbitrum-sepolia-demo-v2.json"), "utf8"));
+    const addrs = new Set();
+    for (const v of Object.values(core.contracts)) addrs.add(v.toLowerCase());
+    for (const v of Object.values(demo.contracts)) addrs.add(v.toLowerCase());
+    for (const v of Object.values(v2.contracts))   addrs.add(v.toLowerCase());
+    addrs.delete(core.contracts.ExposureRegistry.toLowerCase());
+    return addrs;
+  }
+
+  // addresses that MUST be blocked
+  const BLOCKED = {
+    "USDC StableGuardCREReceiver":  "0x22a8588Bbe66Bc393187DA8ce06229551803106b",
+    "USDC DepegEventRegistry":      "0xFd7B8e800b7e550422661feDaCb43fE19F705DaF",
+    "USDC ProtectionHoldLedger":    "0xbE3C970230b3D6A12a52a7D06Fa6EBA5de19037A",
+    "USDC StableGuardVault":        "0x85f5506f55C4c8f2F61DE1D5A833E3d58Dcf6bE9",
+    "Morpho MorphoCREReceiver (v2)":"0xB7C7450FB4C3624Ef21054d044B8d208AdE4da6b",
+    "Morpho MorphoCREReceiver (v1)":"0x9E44d655c8958Cbb080030047948BA2857b10458",
+    "Morpho MorphoSentinelAdapter": "0xe940A8E01DbD27414eFB28e13625E126aA382C89",
+    "Morpho DepegEventRegistry":    "0x7fC227856Ca02DF2B27aAAab2e709104e6b18385",
+  };
+
+  // addresses that MUST be allowed (shared call targets, never protected)
+  const ALLOWED = {
+    "ExposureRegistry (shared admin target)": "0xc961c43a86b101017900045e6Fc3a73F649C295C",
+    "MockKeystoneForwarder (params, not contracts)": "0xd41263567ddfead91504199b8c6c87371e83ca5d",
+  };
+
+  for (const [label, addr] of Object.entries(BLOCKED)) {
+    it(`blocks ${label}`, function () {
+      const set = buildProtectedSet();
+      expect(set.has(addr.toLowerCase()), `${label} must be in protected set`).to.equal(true);
+    });
+  }
+
+  for (const [label, addr] of Object.entries(ALLOWED)) {
+    it(`allows ${label}`, function () {
+      const set = buildProtectedSet();
+      expect(set.has(addr.toLowerCase()), `${label} must NOT be in protected set`).to.equal(false);
+    });
+  }
 });
