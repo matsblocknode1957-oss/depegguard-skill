@@ -1,0 +1,263 @@
+"use strict";
+/**
+ * nvda-demo.test.js
+ *
+ * Hardhat integration test for the NVDA weekend-risk demo stack.
+ * Runs entirely on the local Hardhat network — no testnet needed.
+ *
+ * Deploys the same contracts as the weekend-risk deploy scripts
+ * (DepegEventRegistry with recoveryCooldown=60s, DEPOSIT_ONLY_FREEZE mode)
+ * and runs the full detect-to-protect-to-recover cycle.
+ */
+
+const { ethers } = require("hardhat");
+const { expect } = require("chai");
+const { time }   = require("@nomicfoundation/hardhat-network-helpers");
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+const coder = ethers.AbiCoder.defaultAbiCoder();
+
+function findEvent(receipt, iface, name) {
+  return receipt.logs
+    .map(l => { try { return iface.parseLog(l); } catch { return null; } })
+    .filter(e => e && e.name === name);
+}
+
+let _ts;
+function encodeReport(coin, signalLevel, compositeScore) {
+  const observedAt  = ++_ts;
+  const price18     = signalLevel > 0 ? 940_000_000_000_000_000n : 1_000_000_000_000_000_000n;
+  const deviationBps = signalLevel > 0 ? 600n : 0n;
+  return coder.encode(
+    ["address[]","uint256[]","uint256[]","uint8[]","bytes[]","uint8","uint8","uint256"],
+    [[coin],[price18],[deviationBps],[signalLevel],["0x"],compositeScore,0,observedAt]
+  );
+}
+
+async function sendReport(forwarder, receiverContract, coin, level, score) {
+  const rawReport = encodeReport(coin, level, score);
+  const tx = await receiverContract.connect(forwarder).onReport("0x", rawReport);
+  return tx.wait();
+}
+
+// ── Constants ─────────────────────────────────────────────────────────────────
+
+const NVDA_COIN              = "0x000000000000000000000000000000004e564441";
+const NVDA_SYM               = ethers.zeroPadValue(NVDA_COIN, 32);
+const PAUSE_COORDINATOR_ROLE = ethers.id("PAUSE_COORDINATOR_ROLE");
+const GOVERNANCE_ROLE        = ethers.id("GOVERNANCE_ROLE");
+const REPORTER_ROLE          = ethers.id("REPORTER_ROLE");
+const ACTION_ROLE            = ethers.id("ACTION_ROLE");
+
+const WATCH_THRESHOLD     = 1;
+const CONFIRMED_THRESHOLD = 2;
+const STABILITY_WINDOW    = 3;
+const EVENT_TTL           = 86400n;
+const PENDING_TTL         = 300n;
+const RECOVERY_COOLDOWN   = 60n;      // 1 min — matches demo deploy
+const MAX_REPORT_AGE      = 604800n;  // 7 days — generous for local tests
+const LOCAL_CHAIN_SEL     = 1n;
+const FREEZE_MODE_DEPOSIT_ONLY = 1;
+
+// ── Suite ─────────────────────────────────────────────────────────────────────
+
+describe("NVDA Demo — detect-to-protect-to-recover (ERC-4626, DEPOSIT_ONLY_FREEZE)", function () {
+  let governance, forwarderSigner, stranger;
+  let exposureReg, eventReg, holdLedger, asset, vault, receiver;
+
+  beforeEach(async function () {
+    [governance, forwarderSigner, stranger] = await ethers.getSigners();
+
+    _ts = BigInt((await ethers.provider.getBlock("latest")).timestamp) - 1000n;
+
+    // ExposureRegistry
+    const ExpRegFactory = await ethers.getContractFactory("ExposureRegistry");
+    exposureReg = await ExpRegFactory.deploy(governance.address);
+
+    // DepegEventRegistry (recoveryCooldown=60 — matches demo deploy)
+    const DepegRegFactory = await ethers.getContractFactory("DepegEventRegistry");
+    eventReg = await DepegRegFactory.deploy(
+      governance.address,
+      WATCH_THRESHOLD,
+      CONFIRMED_THRESHOLD,
+      STABILITY_WINDOW,
+      EVENT_TTL,
+      PENDING_TTL,
+      RECOVERY_COOLDOWN
+    );
+
+    // ProtectionHoldLedger
+    const HoldLedgerFactory = await ethers.getContractFactory("ProtectionHoldLedger");
+    holdLedger = await HoldLedgerFactory.deploy(governance.address, governance.address);
+
+    // MockERC20 as vault asset
+    const MockERC20Factory = await ethers.getContractFactory("MockERC20");
+    asset = await MockERC20Factory.deploy("Mock USDC", "mUSDC", 6);
+
+    // StableGuardVault (sgNVDA)
+    const VaultFactory = await ethers.getContractFactory("StableGuardVault");
+    vault = await VaultFactory.deploy(
+      await asset.getAddress(),
+      "StableGuard NVDA Demo Vault",
+      "sgNVDA",
+      governance.address
+    );
+
+    // StableGuardCREReceiver
+    const ReceiverFactory = await ethers.getContractFactory("StableGuardCREReceiver");
+    receiver = await ReceiverFactory.deploy(
+      forwarderSigner.address,
+      await exposureReg.getAddress(),
+      await eventReg.getAddress(),
+      await vault.getAddress(),
+      LOCAL_CHAIN_SEL,
+      await holdLedger.getAddress(),
+      MAX_REPORT_AGE
+    );
+
+    // Wire
+    await eventReg.connect(governance).setHoldLedger(await holdLedger.getAddress());
+    await eventReg.connect(governance).transferController(await receiver.getAddress());
+    await holdLedger.connect(governance).transferCoordinator(await receiver.getAddress());
+    await vault.connect(governance).grantRole(PAUSE_COORDINATOR_ROLE, await receiver.getAddress());
+
+    // Register NVDA exposure with DEPOSIT_ONLY_FREEZE
+    await exposureReg.connect(governance).registerExposure(await vault.getAddress(), NVDA_SYM);
+    await exposureReg.connect(governance).setFreezeMode(await vault.getAddress(), FREEZE_MODE_DEPOSIT_ONLY);
+  });
+
+  // ── 1. Initial state ─────────────────────────────────────────────────────
+
+  it("vault is fully open before any report", async function () {
+    expect(await vault.paused()).to.equal(false, "paused must be false");
+    expect(await vault.depositsFrozen()).to.equal(false, "depositsFrozen must be false");
+  });
+
+  it("stack is correctly wired after deploy", async function () {
+    const receiverAddr = await receiver.getAddress();
+    const [rOk, aOk, pOk, coord] = await Promise.all([
+      eventReg.hasRole(REPORTER_ROLE,          receiverAddr),
+      eventReg.hasRole(ACTION_ROLE,            receiverAddr),
+      eventReg.hasRole(PAUSE_COORDINATOR_ROLE, receiverAddr),  // registry-level role
+      holdLedger.coordinator(),
+    ]);
+    expect(rOk).to.equal(true,  "receiver must have REPORTER_ROLE");
+    expect(aOk).to.equal(true,  "receiver must have ACTION_ROLE");
+    expect(pOk).to.equal(true,  "receiver must have PAUSE_COORDINATOR_ROLE (registry)");
+    expect(coord.toLowerCase()).to.equal(
+      receiverAddr.toLowerCase(), "holdLedger coordinator must be receiver"
+    );
+  });
+
+  // ── 2. Report from wrong caller ──────────────────────────────────────────
+
+  it("rejects onReport from non-forwarder address", async function () {
+    const rawReport = encodeReport(NVDA_COIN, 3, 3);
+    await expect(
+      receiver.connect(stranger).onReport("0x", rawReport)
+    ).to.be.reverted;
+  });
+
+  // ── 3. WATCH state — no freeze ───────────────────────────────────────────
+
+  it("1 CRITICAL report opens WATCH event but does not freeze vault", async function () {
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 1, 1);
+    expect(await vault.depositsFrozen()).to.equal(false, "WATCH must not freeze");
+    expect(await vault.paused()).to.equal(false);
+  });
+
+  // ── 4. CONFIRMED_DEPEG → DEPOSIT_ONLY_FREEZE ────────────────────────────
+
+  it("2 CRITICAL reports trigger DEPOSIT_ONLY_FREEZE (depositsFrozen=true, paused=false)", async function () {
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 1, 1); // WATCH
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 3, 3); // CONFIRMED_DEPEG
+    expect(await vault.depositsFrozen()).to.equal(true,  "deposits must be frozen");
+    expect(await vault.paused()).to.equal(false, "full pause must NOT be set for DEPOSIT_ONLY");
+  });
+
+  // ── 5. 3 × STABLE → auto-recovery, vault unpauses ───────────────────────
+
+  it("3 STABLE reports unfreeze vault deposits (auto-recovery, no human action)", async function () {
+    // Freeze
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 1, 1);
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 3, 3);
+    expect(await vault.depositsFrozen()).to.equal(true);
+
+    // Recover — 3 consecutive stable reports hit stabilityWindow=3
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 0, 0);
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 0, 0);
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 0, 0);
+
+    // Vault unpauses immediately after the 3rd stable report
+    expect(await vault.depositsFrozen()).to.equal(false, "deposits must be unfrozen after 3 stable");
+  });
+
+  // ── 6. finalizeRecovery + NORMAL after 60s cooldown ─────────────────────
+
+  it("event terminates to NORMAL after 60s cooldown + 1 more stable report", async function () {
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 1, 1);
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 3, 3);
+
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 0, 0);
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 0, 0);
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 0, 0);
+    // vault already unpaused at this point
+
+    // Advance clock past 60s recoveryCooldown
+    await time.increase(60);
+    _ts = BigInt((await ethers.provider.getBlock("latest")).timestamp) - 10n;
+
+    const receipt = await sendReport(forwarderSigner, receiver, NVDA_COIN, 0, 0);
+    const termEvents = findEvent(receipt, eventReg.interface, "EventTerminated");
+    expect(termEvents.length).to.equal(1, "EventTerminated must fire");
+    expect(termEvents[0].args.terminal).to.equal(7n, "terminal state must be NORMAL (7)");
+    expect(await vault.depositsFrozen()).to.equal(false, "vault must still be open at NORMAL");
+  });
+
+  // ── 7. Full cycle, then repeat depeg re-freezes ──────────────────────────
+
+  it("second depeg re-freezes vault after full recovery cycle", async function () {
+    // Cycle 1: freeze → recover → NORMAL
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 1, 1);
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 3, 3);
+    for (let i = 0; i < 3; i++) {
+      await sendReport(forwarderSigner, receiver, NVDA_COIN, 0, 0);
+    }
+    await time.increase(60);
+    _ts = BigInt((await ethers.provider.getBlock("latest")).timestamp) - 10n;
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 0, 0); // NORMAL
+    expect(await vault.depositsFrozen()).to.equal(false, "cycle 1 must leave vault open");
+
+    // Cycle 2: new depeg re-freezes
+    _ts = BigInt((await ethers.provider.getBlock("latest")).timestamp) - 1n;
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 1, 1);
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 3, 3);
+    expect(await vault.depositsFrozen()).to.equal(true, "cycle 2 must re-freeze deposits");
+  });
+
+  // ── 8. CAUTION report (level=1) opens WATCH, does not freeze ─────────────
+
+  it("CAUTION-level report (signalLevel=1, compositeScore=1) opens WATCH without freezing", async function () {
+    // A single level-1 report opens WATCH (watchThreshold=1) but needs
+    // compositeScore >= confirmedThreshold=2 to advance to CONFIRMED_DEPEG.
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 1, 1); // WATCH
+    expect(await vault.depositsFrozen()).to.equal(false);
+  });
+
+  // ── 9. hold count returns to zero after recovery ──────────────────────────
+
+  it("active hold count is 0 before depeg and 0 after recovery", async function () {
+    expect(await holdLedger.activeHoldCount(await vault.getAddress())).to.equal(0n);
+
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 1, 1);
+    await sendReport(forwarderSigner, receiver, NVDA_COIN, 3, 3);
+    expect(await holdLedger.activeHoldCount(await vault.getAddress())).to.equal(1n);
+
+    for (let i = 0; i < 3; i++) {
+      await sendReport(forwarderSigner, receiver, NVDA_COIN, 0, 0);
+    }
+    // Hold released during auto-recovery
+    expect(await holdLedger.activeHoldCount(await vault.getAddress())).to.equal(0n);
+  });
+});

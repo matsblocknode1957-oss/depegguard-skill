@@ -1,0 +1,206 @@
+"use strict";
+/**
+ * relay-nvda.js  —  Relay RWA Watch verdict to NVDADemoReceiver via MockKeystoneForwarder.
+ *
+ * Usage:
+ *   node relay-nvda.js                           dry run (prints report, no tx)
+ *   node relay-nvda.js --send                    send once using live /api/check verdict
+ *   node relay-nvda.js --simulate DO_NOT_TRUST   dry run, forced verdict
+ *   node relay-nvda.js --simulate OK             dry run, forced verdict
+ *   node relay-nvda.js --simulate DO_NOT_TRUST --send  send once, forced verdict
+ *   node relay-nvda.js --simulate OK --send            send once, forced verdict
+ *
+ * Env vars (from stableguard-cre/.env):
+ *   CRE_ETH_PRIVATE_KEY   relay wallet private key (testnet only)
+ *   ARB_SEPOLIA_RPC       optional RPC override (default: public Arb Sepolia endpoint)
+ *
+ * Reads:  deployments/arbitrum-sepolia-weekend-risk.json (receiver address)
+ *         deployments/arbitrum-sepolia.json              (forwarder address)
+ *
+ * Run from project root.
+ */
+
+const { ethers }  = require("ethers");
+const https       = require("https");
+const path        = require("path");
+const fs          = require("fs");
+
+// ── Constants ────────────────────────────────────────────────────────────────
+
+const ROOT           = path.resolve(__dirname, "../../..");
+const DEFAULT_RPC    = "https://sepolia-rollup.arbitrum.io/rpc";
+const RWA_WATCH_URL  = "https://rwa-watch.netlify.app/api/check?asset=NVDA";
+const NVDA_COIN      = "0x000000000000000000000000000000004e564441";
+
+// signal level per verdict
+const VERDICT_MAP = {
+  DO_NOT_TRUST: { level: 3, score: 3, label: "CRITICAL" },
+  CAUTION:      { level: 1, score: 1, label: "WATCH"    },
+  OK:           { level: 0, score: 0, label: "STABLE"   },
+};
+
+const FORWARDER_ABI = [
+  "function report(address receiver, bytes calldata rawReport, bytes calldata reportContext, bytes[] calldata signatures) external",
+];
+
+const VAULT_ABI = [
+  "function paused() external view returns (bool)",
+  "function depositsFrozen() external view returns (bool)",
+];
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+function loadEnv() {
+  const raw = fs.readFileSync(path.join(ROOT, "stableguard-cre", ".env"), "utf8");
+  const env = {};
+  for (const line of raw.split("\n")) {
+    const m = line.match(/^(\w+)\s*=\s*(.*)$/);
+    if (m) env[m[1]] = m[2].trim().replace(/^["']|["']$/g, "");
+  }
+  return env;
+}
+
+function fetchJson(url) {
+  return new Promise((resolve, reject) => {
+    https.get(url, res => {
+      let body = "";
+      res.on("data", d => body += d);
+      res.on("end", () => {
+        try { resolve(JSON.parse(body)); }
+        catch (e) { reject(new Error(`Failed to parse response: ${body.slice(0, 200)}`)); }
+      });
+    }).on("error", reject);
+  });
+}
+
+function encodeReport(coin, level, score) {
+  const coder      = ethers.AbiCoder.defaultAbiCoder();
+  const price18    = level > 0 ? 940_000_000_000_000_000n : 1_000_000_000_000_000_000n;
+  const devBps     = level > 0 ? 600n : 0n;
+  const observedAt = BigInt(Math.floor(Date.now() / 1000));
+  return coder.encode(
+    ["address[]","uint256[]","uint256[]","uint8[]","bytes[]","uint8","uint8","uint256"],
+    [[coin],[price18],[devBps],[level],["0x"],score,0,observedAt]
+  );
+}
+
+async function vaultStateStr(vault) {
+  const [paused, frozen] = await Promise.all([vault.paused(), vault.depositsFrozen()]);
+  if (paused)  return "FULLY PAUSED (deposits + withdrawals)";
+  if (frozen)  return "DEPOSITS FROZEN (withdrawals open)";
+  return "OPEN";
+}
+
+// ── Main ─────────────────────────────────────────────────────────────────────
+
+async function main() {
+  // Parse args
+  const args       = process.argv.slice(2);
+  const shouldSend = args.includes("--send");
+  const simIdx     = args.indexOf("--simulate");
+  const simVerdict = simIdx >= 0 ? args[simIdx + 1]?.toUpperCase() : null;
+
+  if (simVerdict && !["DO_NOT_TRUST", "OK"].includes(simVerdict)) {
+    console.error(`--simulate must be DO_NOT_TRUST or OK. Got: ${simVerdict}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  // Load config
+  const env  = loadEnv();
+  const pk   = env.CRE_ETH_PRIVATE_KEY;
+  if (!pk) throw new Error("CRE_ETH_PRIVATE_KEY not set in stableguard-cre/.env");
+
+  const rpc  = env.ARB_SEPOLIA_RPC || DEFAULT_RPC;
+  const core = JSON.parse(fs.readFileSync(path.join(ROOT, "deployments", "arbitrum-sepolia.json"), "utf8"));
+  const wr   = JSON.parse(fs.readFileSync(path.join(ROOT, "deployments", "arbitrum-sepolia-weekend-risk.json"), "utf8"));
+
+  const receiverAddr  = wr.contracts.NVDADemoReceiver;
+  const vaultAddr     = wr.contracts.NVDADemoVault;
+  const forwarderAddr = core.params.keystoneForwarder;
+
+  if (!receiverAddr) throw new Error("NVDADemoReceiver not in weekend-risk.json — run deploy scripts first");
+
+  const provider  = new ethers.JsonRpcProvider(rpc);
+  const wallet    = new ethers.Wallet(pk.startsWith("0x") ? pk : `0x${pk}`, provider);
+  const forwarder = new ethers.Contract(forwarderAddr, FORWARDER_ABI, wallet);
+  const vault     = new ethers.Contract(vaultAddr, VAULT_ABI, provider);
+
+  // ── Fetch verdict ──────────────────────────────────────────────────────────
+  let verdict, reason;
+  if (simVerdict) {
+    verdict = simVerdict;
+    reason  = "(simulated)";
+  } else {
+    console.log(`Fetching ${RWA_WATCH_URL} ...`);
+    const data = await fetchJson(RWA_WATCH_URL);
+    verdict    = data.verdict;
+    reason     = data.reason ?? "";
+    console.log(`RWA Watch response: verdict=${verdict}  gap_pct=${data.gap_pct ?? "n/a"}`);
+    console.log(`Reason: ${reason}`);
+  }
+  console.log();
+
+  // ── Simulation banner ──────────────────────────────────────────────────────
+  if (simVerdict) {
+    console.log("┌─────────────────────────────────────────┐");
+    console.log(`│  *** SIMULATED VERDICT (demo): ${simVerdict.padEnd(12)} ***  │`);
+    console.log("└─────────────────────────────────────────┘");
+    console.log();
+  }
+
+  // ── Map verdict → signal ───────────────────────────────────────────────────
+  const mapping = VERDICT_MAP[verdict];
+  if (!mapping) {
+    console.log(`Verdict "${verdict}" → no report sent (UNKNOWN or NO_ORACLE — skip).`);
+    return;
+  }
+
+  const { level, score, label } = mapping;
+  const rawReport = encodeReport(NVDA_COIN, level, score);
+
+  // ── Vault state before ─────────────────────────────────────────────────────
+  const stateBefore = await vaultStateStr(vault);
+  console.log(`Vault state BEFORE:  ${stateBefore}`);
+  console.log();
+
+  // ── Report summary ─────────────────────────────────────────────────────────
+  console.log(`Report to send:`);
+  console.log(`  coin:        ${NVDA_COIN}`);
+  console.log(`  verdict:     ${verdict}  →  signalLevel=${level} (${label})`);
+  console.log(`  receiver:    ${receiverAddr}`);
+  console.log(`  forwarder:   ${forwarderAddr}`);
+  console.log(`  dry run:     ${!shouldSend}`);
+  if (simVerdict) {
+    console.log("  *** SIMULATED VERDICT (demo) ***");
+  }
+  console.log();
+
+  if (!shouldSend) {
+    console.log("DRY RUN — no transaction sent. Add --send to actually submit.");
+    return;
+  }
+
+  // ── Send ───────────────────────────────────────────────────────────────────
+  console.log("Sending via MockKeystoneForwarder.report(receiver, rawReport, '0x', [])...");
+  if (simVerdict) {
+    console.log("*** SIMULATED VERDICT (demo) — sending forced report ***");
+  }
+  const tx = await forwarder.report(receiverAddr, rawReport, "0x", []);
+  console.log("Tx hash:", tx.hash);
+  console.log("Waiting for confirmation...");
+  await tx.wait();
+  console.log("Confirmed.");
+  console.log();
+
+  // ── Vault state after ──────────────────────────────────────────────────────
+  const stateAfter = await vaultStateStr(vault);
+  console.log(`Vault state AFTER:   ${stateAfter}`);
+
+  if (simVerdict) {
+    console.log();
+    console.log("*** SIMULATED VERDICT (demo) — report sent with forced verdict ***");
+  }
+}
+
+main().catch(err => { console.error(err); process.exitCode = 1; });
