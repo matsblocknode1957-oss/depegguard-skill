@@ -478,6 +478,118 @@ as the escape hatch in `diagnose-nvda-demo.js` output.
 
 ---
 
+## Variant Comparison: ERC-4626 (this plan) vs Morpho
+
+The recommended implementation above deploys a `StableGuardVault` (ERC-4626) and uses
+`DEPOSIT_ONLY_FREEZE`. A Morpho variant exists: `StableGuardCREReceiver` +
+`MorphoSentinelAdapter` + `MockMorphoVaultV2` bound to the NVDA coin, so the protect
+step is "Morpho vault caps zeroed" rather than "vault deposits paused".
+
+### ERC-4626 variant (this plan)
+
+| Attribute | Value |
+|-----------|-------|
+| Vault contract | `StableGuardVault` |
+| Protect action | `vault.pauseDeposits()` |
+| Recovery action | `vault.unpauseDeposits()` — called automatically in `onReport()` |
+| Recovery story | **Fully automatic** — no governance step |
+| Extra contracts | None beyond the base stack |
+| Wiring steps | 10 (as listed in §4) |
+
+### Morpho variant
+
+#### Extra contracts (beyond the base stack)
+
+Instead of `StableGuardVault`, the vault is `MockMorphoVaultV2`. Add `MorphoSentinelAdapter`
+to the stack. The receiver is the same `StableGuardCREReceiver`, wired via `setMorphoAdapter()`
+so `isMorpho = true`.
+
+#### Extra wiring steps (~6 additional txs on top of the base 10)
+
+1. `mockVault.setIsSentinel(adapter, true)` — grants sentinel role required for cap changes
+2. `mockVault.setCap(marketId, initialAbsCap, initialRelCap)` — sets initial supply caps on NVDA market
+3. `mockVault.setAllocation(marketId, amount)` — sets initial allocation so `deallocate()` has assets to withdraw
+4. `adapter.setReceiver(nvdaReceiver)` — connects adapter to receiver
+5. `adapter.registerMarkets(nvdaCoin, [marketId])` — registers the NVDA market(s) with the adapter
+6. `receiver.setMorphoAdapter(adapter)` — activates the Morpho path in receiver
+
+#### What zeroing caps does and doesn't stop (Morpho terms)
+
+| Action | State during Morpho protection |
+|--------|-------------------------------|
+| New vault capital deployed to NVDA market | **BLOCKED** — `absoluteCap=0` prevents new supply allocations |
+| Existing vault allocation in NVDA market | **Withdrawn** — `deallocate()` pulls idle assets back to vault at protect time |
+| New deposits into the vault itself | **Allowed** — vault still accepts deposits; capital cannot flow onward to the capped market |
+| Borrowers drawing against existing NVDA collateral | **Allowed** — `decreaseAbsoluteCap(0)` stops new supply; existing borrow capacity is unaffected |
+| Lenders withdrawing existing NVDA market positions | **Allowed** — existing lender positions can exit; market liquidity is not locked |
+| Repayments and collateral changes | **Unaffected** |
+| Liquidations | **Unaffected** |
+
+**Key distinction from ERC-4626 freeze:** vault deposits are still accepted in the Morpho
+variant — capital just cannot flow onward to the capped market. The ERC-4626
+`DEPOSIT_ONLY_FREEZE` is upstream (blocks capital entry at the vault); Morpho cap-zeroing
+is downstream (blocks market deployment from the vault).
+
+#### Recovery gap — critical
+
+`MorphoSentinelAdapter.onRecovery()` (lines 223–226 of `MorphoSentinelAdapter.sol`) **only
+emits `MorphoRecoverySignalled(coin)`** — it does not restore caps. Caps remain at zero
+after the receiver's recovery path fires. To reopen the NVDA market, the vault curator
+must call `mockVault.setCap(marketId, originalAbsCap, originalRelCap)` explicitly.
+
+For the demo, `demo-rwa-nvda.js` would need a final step:
+
+```
+Step 7: mockVault.setCap(marketId, originalAbsCap, originalRelCap)
+        // simulates curator governance tx; label clearly in console output
+```
+
+This breaks the "fully automatic recovery" narrative that the ERC-4626 variant delivers.
+
+#### Extra hours
+
+| Extra work | Hours |
+|------------|-------|
+| Configure adapter `registerMarkets` + mock vault market IDs | 0.5 h |
+| Adjust deploy script for MockMorphoVaultV2 + 6 extra wiring txs | 0.5 h |
+| Adjust demo script for curator cap-restore step + labelling | 0.5 h |
+| Integration test coverage for Morpho path | 0.5 h |
+| **Total extra** | **~2 h** |
+
+#### Honest one-line hackathon entry wording (Morpho variant)
+
+> "Zeroes Morpho vault supply caps and deallocates idle NVDA market assets automatically
+> on sentinel trigger; cap restoration after oracle recovery is a curator governance step."
+
+#### Testnet vs production relay
+
+On testnet, the verdict travels: **relay script → `MockKeystoneForwarder` → receiver**.
+The `MockKeystoneForwarder` is permissionless — no DON signature verification; any EOA can
+submit a report. This is the same relay path for both ERC-4626 and Morpho variants.
+
+In production, this would be a **CRE workflow**: a Chainlink DON fetches `/api/check`,
+signs the result, and submits via the production `KeystoneForwarder` which enforces DON
+signature verification. The receiver contract interfaces (`onReport`,
+`StableGuardCREReceiver`) are identical between testnet and production — the trust model
+changes, not the contract code.
+
+### Recommendation
+
+**Use the ERC-4626 variant (this plan) for the Dec 6 demo.**
+
+The ERC-4626 path delivers fully automatic protect and recover — no governance step, no
+manual cap restore, nothing the audience needs to mentally discount. That is the cleanest
+narrative for a 3-minute camera run.
+
+The Morpho variant is the right production path — Morpho is the dominant Arbitrum lending
+market and zeroing caps is a real risk-management primitive — but the recovery gap breaks
+the fully-automatic story and costs ~2 extra hours on a tight deadline. If a Morpho-specific
+panel exists, the honest framing is: "our recovery signals the curator; cap restoration is
+a governance decision." That is accurate and defensible. For the Dec 6 demo, the ERC-4626
+vault closes the loop on camera without caveats.
+
+---
+
 ## Contract addresses (reference)
 
 **Existing (do not redeploy):**
