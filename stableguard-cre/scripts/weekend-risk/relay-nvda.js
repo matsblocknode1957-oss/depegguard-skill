@@ -50,6 +50,20 @@ const VAULT_ABI = [
   "function depositsFrozen() external view returns (bool)",
 ];
 
+const REGISTRY_ABI = [
+  "function getActiveEventId(address coin) external view returns (bytes32)",
+  "function getDepegEvent(bytes32 eventId) external view returns (tuple(address coin, bytes32 rootIncidentId, uint8 state, uint8 compositeScore, uint8 stableCount, bytes32 evidenceRoot, uint256 createdAt, uint256 observedAt, uint256 protectionInitiatedAt, uint256 recoveryInitiatedAt, tuple(uint64 chainSelector, address vault, uint8 state)[] destinations))",
+];
+
+// keccak256("ReportProcessed(address,bytes32,bytes2,bool)")
+const REPORT_PROCESSED_TOPIC =
+  "0x3617b009e9785c42daebadb6d3fb553243a4bf586d07ea72d65d80013ce116b5";
+
+const STATE_NAMES = [
+  "WATCH","CONFIRMED_DEPEG","PROTECTION_PENDING","PARTIALLY_PROTECTED","PROTECTED",
+  "RECOVERY_PENDING","PARTIALLY_RECOVERED","NORMAL","EXPIRED","FAILED","SUPERSEDED",
+];
+
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 function loadEnv() {
@@ -203,13 +217,54 @@ async function main() {
   const tx = await forwarder.report(receiverAddr, "0x", rawReport, []);
   console.log("Tx hash:", tx.hash);
   console.log("Waiting for confirmation...");
-  await tx.wait();
-  console.log("Confirmed.");
+  const receipt = await tx.wait();
+  console.log(`Confirmed.  Block: ${receipt.blockNumber}`);
+  console.log();
+
+  // ── Decode ReportProcessed from forwarder log ──────────────────────────────
+  const rpLog = receipt.logs.find(
+    l => l.address.toLowerCase() === forwarderAddr.toLowerCase()
+      && l.topics[0] === REPORT_PROCESSED_TOPIC
+  );
+
+  let reportAccepted;
+  if (!rpLog) {
+    reportAccepted = false;
+    console.error("No ReportProcessed log found in receipt (forwarder did not emit).");
+  } else {
+    [reportAccepted] = ethers.AbiCoder.defaultAbiCoder().decode(["bool"], rpLog.data);
+  }
+
+  if (!reportAccepted) {
+    console.error("╔═════════════════════════════════════════════════════════════╗");
+    console.error("║  REPORT REJECTED BY RECEIVER — result=false                 ║");
+    console.error("║  The receiver reverted; the forwarder swallowed the error.  ║");
+    console.error("║  No event was created or advanced. Vault is unchanged.      ║");
+    console.error("╚═════════════════════════════════════════════════════════════╝");
+  } else {
+    console.log("✓ Report accepted by receiver (result=true).");
+  }
+  console.log();
+
+  // ── NVDA event state ───────────────────────────────────────────────────────
+  const registry = new ethers.Contract(wr.contracts.NVDADemoEventRegistry, REGISTRY_ABI, provider);
+  const eventId  = await registry.getActiveEventId(NVDA_COIN);
+  if (eventId === ethers.ZeroHash) {
+    console.log("NVDA event state:    none (no active event)");
+  } else {
+    const ev        = await registry.getDepegEvent(eventId);
+    const stateName = STATE_NAMES[Number(ev.state)] ?? `unknown(${ev.state})`;
+    console.log(`NVDA event state:    ${stateName}  (${eventId.slice(0, 18)}…)`);
+  }
   console.log();
 
   // ── Vault state after ──────────────────────────────────────────────────────
   const stateAfter = await vaultStateStr(vault);
   console.log(`Vault state AFTER:   ${stateAfter}`);
+
+  if (!reportAccepted) {
+    process.exitCode = 1;
+  }
 
   if (simVerdict) {
     console.log();
