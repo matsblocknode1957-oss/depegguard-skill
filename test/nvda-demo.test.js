@@ -163,21 +163,24 @@ describe("NVDA Demo — detect-to-protect-to-recover (ERC-4626, DEPOSIT_ONLY_FRE
 
   // ── 2b. Relay arg-order guard ─────────────────────────────────────────────
   //
-  // MockKeystoneForwarder on-chain passes report(receiver, arg2, arg3, sigs) through
-  // to receiver.onReport(arg2, arg3).  The receiver abi.decodes its SECOND param as
-  // the report payload.  Putting ABI data in arg2 (rawReport slot) and "0x" in arg3
-  // (reportContext slot) therefore leaves report="0x" → abi.decode reverts.
-  // The relay MUST call forwarder.report(receiver, "0x", rawReport, []) so the data
-  // arrives in arg3 and the receiver sees onReport("0x", rawReport).
+  // MockKeystoneForwarder.report(receiver, rawReport, reportContext, sigs) calls
+  // receiver.onReport(reportContext, rawReport) — the args are SWAPPED.
+  // The receiver abi.decodes its SECOND param, so the ABI payload must go into
+  // rawReport (arg2) and "0x" into reportContext (arg3).
+  //
+  // These two tests call onReport directly (bypassing the forwarder) to confirm
+  // which arg order the receiver requires.  The forwarder-path test below verifies
+  // that relay-nvda.js's forwarder.report(receiver, rawReport, "0x", []) call
+  // sends data through correctly end-to-end.
 
-  it("onReport(rawReport, '0x') reverts — wrong relay arg order", async function () {
+  it("onReport(rawReport, '0x') reverts — wrong receiver arg order", async function () {
     const rawReport = encodeReport(NVDA_COIN, 1, 1);
     await expect(
       receiver.connect(forwarderSigner).onReport(rawReport, "0x")
     ).to.be.reverted;
   });
 
-  it("onReport('0x', rawReport) succeeds — correct relay arg order", async function () {
+  it("onReport('0x', rawReport) succeeds — correct receiver arg order", async function () {
     const rawReport = encodeReport(NVDA_COIN, 1, 1);
     await expect(
       receiver.connect(forwarderSigner).onReport("0x", rawReport)
@@ -339,4 +342,98 @@ describe("Guard — buildProtectedSet covers all existing stacks", function () {
       expect(set.has(addr.toLowerCase()), `${label} must NOT be in protected set`).to.equal(false);
     });
   }
+});
+
+// ── MockKeystoneForwarder forwarder-path tests ────────────────────────────────
+//
+// The earlier NVDA Demo suite calls receiver.onReport() directly and skips the
+// forwarder entirely.  These tests send through MockKeystoneForwarder.report()
+// using the same encoding that relay-nvda.js uses, confirming that the
+// forwarder-to-receiver plumbing is correct end-to-end.
+//
+// MockKeystoneForwarder.report(receiver, rawReport, reportContext, sigs) calls
+// receiver.onReport(reportContext, rawReport) — args swapped.  Passing empty
+// rawReport reverts the forwarder with InvalidReport() (0xb55ac754).
+
+describe("NVDA Demo — MockKeystoneForwarder forwarder-path", function () {
+  let governance, alice;
+  let exposureReg, eventReg, holdLedger, asset, vault, receiver, mockForwarder;
+
+  beforeEach(async function () {
+    [governance, alice] = await ethers.getSigners();
+    _ts = BigInt((await ethers.provider.getBlock("latest")).timestamp) - 1000n;
+
+    const MockFwdFactory    = await ethers.getContractFactory("MockKeystoneForwarder");
+    mockForwarder = await MockFwdFactory.deploy();
+
+    const ExpRegFactory     = await ethers.getContractFactory("ExposureRegistry");
+    exposureReg = await ExpRegFactory.deploy(governance.address);
+
+    const DepegRegFactory   = await ethers.getContractFactory("DepegEventRegistry");
+    eventReg = await DepegRegFactory.deploy(
+      governance.address, WATCH_THRESHOLD, CONFIRMED_THRESHOLD,
+      STABILITY_WINDOW, EVENT_TTL, PENDING_TTL, RECOVERY_COOLDOWN
+    );
+
+    const HoldLedgerFactory = await ethers.getContractFactory("ProtectionHoldLedger");
+    holdLedger = await HoldLedgerFactory.deploy(governance.address, governance.address);
+
+    const MockERC20Factory  = await ethers.getContractFactory("MockERC20");
+    asset = await MockERC20Factory.deploy("Mock USDC", "mUSDC", 6);
+
+    const VaultFactory      = await ethers.getContractFactory("StableGuardVault");
+    vault = await VaultFactory.deploy(
+      await asset.getAddress(), "StableGuard NVDA Demo Vault", "sgNVDA", governance.address
+    );
+
+    // Receiver wired to the local MockKeystoneForwarder
+    const ReceiverFactory   = await ethers.getContractFactory("StableGuardCREReceiver");
+    receiver = await ReceiverFactory.deploy(
+      await mockForwarder.getAddress(),
+      await exposureReg.getAddress(),
+      await eventReg.getAddress(),
+      await vault.getAddress(),
+      LOCAL_CHAIN_SEL,
+      await holdLedger.getAddress(),
+      MAX_REPORT_AGE
+    );
+
+    await eventReg.connect(governance).setHoldLedger(await holdLedger.getAddress());
+    await eventReg.connect(governance).transferController(await receiver.getAddress());
+    await holdLedger.connect(governance).transferCoordinator(await receiver.getAddress());
+    await vault.connect(governance).grantRole(PAUSE_COORDINATOR_ROLE, await receiver.getAddress());
+    await exposureReg.connect(governance).registerExposure(await vault.getAddress(), NVDA_SYM);
+    await exposureReg.connect(governance).setFreezeMode(await vault.getAddress(), FREEZE_MODE_DEPOSIT_ONLY);
+  });
+
+  it("CAUTION report opens WATCH via forwarder.report(receiver, rawReport, '0x', [])", async function () {
+    // Same encoding as relay-nvda.js encodeReport(): 8-tuple ABI, level=1 score=1
+    const rawReport = encodeReport(NVDA_COIN, 1, 1);
+
+    // relay-nvda.js encoding: rawReport (ABI payload) in arg2, "0x" in arg3 (reportContext)
+    // Forwarder swaps: calls receiver.onReport("0x", rawReport) → opens WATCH event
+    await mockForwarder.connect(alice).report(
+      await receiver.getAddress(),
+      rawReport,
+      "0x",
+      []
+    );
+
+    const eventId = await eventReg.getActiveEventId(NVDA_COIN);
+    expect(eventId).to.not.equal(ethers.ZeroHash, "WATCH event must be opened on CAUTION");
+  });
+
+  it("swapped relay arg order: rawReport='0x' reverts with InvalidReport()", async function () {
+    // This replicates the bug introduced by the arg swap:
+    // forwarder.report(receiver, "0x", rawReport, []) → InvalidReport() at the forwarder
+    const rawReport = encodeReport(NVDA_COIN, 1, 1);
+    await expect(
+      mockForwarder.connect(alice).report(
+        await receiver.getAddress(),
+        "0x",        // empty rawReport — forwarder rejects before calling receiver
+        rawReport,
+        []
+      )
+    ).to.be.revertedWithCustomError(mockForwarder, "InvalidReport");
+  });
 });

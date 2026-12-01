@@ -206,15 +206,40 @@ async function main() {
     return;
   }
 
+  // ── Pre-flight simulation ──────────────────────────────────────────────────
+  // MockKeystoneForwarder passes report(receiver, rawReport, reportContext, sigs)
+  // to receiver.onReport(reportContext, rawReport) — args are SWAPPED.
+  // The receiver abi.decodes its SECOND param (rawReport), so the ABI payload
+  // must go into rawReport (arg2) and "0x" into reportContext (arg3).
+  // A staticCall here catches InvalidReport() (0xb55ac754) or other forwarder
+  // errors before spending gas on a transaction that would revert.
+  console.log("Pre-flight simulation (staticCall)...");
+  try {
+    await forwarder.report.staticCall(receiverAddr, rawReport, "0x", []);
+    console.log("Simulation OK\n");
+  } catch (err) {
+    const data = err.data ?? err.info?.error?.data ?? err.info?.error?.error?.data;
+    let msg;
+    if (data) {
+      if (data.startsWith("0xb55ac754"))
+        msg = "InvalidReport() — rawReport is empty or malformed";
+      else
+        msg = `custom error ${data.slice(0, 10)}`;
+    } else {
+      msg = (err.shortMessage ?? err.message ?? String(err)).slice(0, 200);
+    }
+    console.error(`Simulation FAILED: ${msg}`);
+    console.error("Transaction not sent.");
+    process.exitCode = 1;
+    return;
+  }
+
   // ── Send ───────────────────────────────────────────────────────────────────
-  // MockKeystoneForwarder on-chain passes report(receiver, arg2, arg3, sigs) directly to
-  // receiver.onReport(arg2, arg3). The receiver decodes its SECOND param as the ABI report,
-  // so the ABI-encoded data must go into arg3 (the reportContext slot), not arg2 (rawReport slot).
-  console.log("Sending via MockKeystoneForwarder.report(receiver, '0x', rawReport, [])...");
+  console.log("Sending via MockKeystoneForwarder.report(receiver, rawReport, '0x', [])...");
   if (simVerdict) {
     console.log("*** SIMULATED VERDICT (demo) — sending forced report ***");
   }
-  const tx = await forwarder.report(receiverAddr, "0x", rawReport, []);
+  const tx = await forwarder.report(receiverAddr, rawReport, "0x", []);
   console.log("Tx hash:", tx.hash);
   console.log("Waiting for confirmation...");
   const receipt = await tx.wait();
