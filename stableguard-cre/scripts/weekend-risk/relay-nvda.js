@@ -310,7 +310,14 @@ async function main() {
   }
 
   // Stage 2: call receiver.onReport(metadata, body) (from=forwarder)
-  console.log("Pre-flight stage 2: eth_call receiver.onReport (from=forwarder)...");
+  // Also estimate gas at this stage — we cannot rely on estimateGas on forwarder.report()
+  // because the forwarder swallows receiver reverts, making the outer tx always succeed.
+  // estimateGas binary-searches for minimum gas where the OUTER tx doesn't revert, which
+  // may be far less than what the receiver needs to complete (it just has to not OOG at
+  // the forwarder level).  Instead we estimate directly on the receiver, then add overhead
+  // for the two 63/64 EIP-150 gas reductions from report() → this.route() → call(gas()).
+  let gasLimit;
+  console.log("Pre-flight stage 2: eth_call + estimateGas receiver.onReport (from=forwarder)...");
   {
     const rcIface   = new ethers.Interface([
       "function onReport(bytes calldata metadata, bytes calldata report) external",
@@ -325,6 +332,16 @@ async function main() {
       process.exitCode = 1;
       return;
     }
+    const receiverGas = await provider.estimateGas({ from: forwarderAddr, to: receiverAddr, data: rcData });
+    // Add 100k overhead for: (a) two 63/64 EIP-150 reductions in the call chain
+    // (report→this.route external call, then route→assembly call), (b) forwarder opcodes,
+    // (c) ERC165 supportsInterface check in route().  Multiply by 1.5 for headroom.
+    const FORWARDER_OVERHEAD = 100_000n;
+    const MIN_GAS_LIMIT      = 1_500_000n;
+    const estimated = BigInt(Math.ceil(Number(receiverGas + FORWARDER_OVERHEAD) * 1.5));
+    gasLimit = estimated < MIN_GAS_LIMIT ? MIN_GAS_LIMIT : estimated;
+    console.log(`  Receiver estimateGas: ${receiverGas.toString()}`);
+    console.log(`  Sending with gasLimit: ${gasLimit.toString()} (receiver + overhead × 1.5, min 1,500,000)`);
   }
   console.log();
 
@@ -333,7 +350,7 @@ async function main() {
   if (simVerdict) {
     console.log("*** SIMULATED VERDICT (demo) — sending forced report ***");
   }
-  const tx = await forwarder.report(receiverAddr, rawReport, "0x", []);
+  const tx = await forwarder.report(receiverAddr, rawReport, "0x", [], { gasLimit });
   console.log("Tx hash:", tx.hash);
   console.log("Waiting for confirmation...");
   const receipt = await tx.wait();

@@ -539,4 +539,65 @@ describe("NVDA Demo — MockKeystoneForwarder forwarder-path", function () {
     const count = await tightReceiver.reportCount();
     expect(count).to.equal(0n, "reportCount must be 0 — receiver never ran reportCount++");
   });
+
+  it("DO_NOT_TRUST: too-low gasLimit gives result=false; relay-computed gasLimit gives result=true and freezes vault", async function () {
+    // Mirror the on-chain scenario: CAUTION first (opens WATCH event), then DO_NOT_TRUST.
+    await mockForwarder.connect(alice).report(
+      await receiver.getAddress(), buildRawReport(NVDA_COIN, 1, 1), "0x", []
+    );
+
+    // ── Estimate receiver gas now that WATCH event is open ─────────────────────
+    // Estimate against the current state (WATCH open) so both gas limits are
+    // computed against the actual DO_NOT_TRUST execution path.
+    const rcIface = new ethers.Interface([
+      "function onReport(bytes calldata metadata, bytes calldata report) external",
+    ]);
+    const dntReport1   = buildRawReport(NVDA_COIN, 3, 3);
+    const dntBytes1    = ethers.getBytes(dntReport1);
+    const metaHex1     = ethers.hexlify(dntBytes1.slice(FORWARDER_METADATA_LENGTH, METADATA_LENGTH));
+    const bodyHex1     = ethers.hexlify(dntBytes1.slice(METADATA_LENGTH));
+    const rcData1      = rcIface.encodeFunctionData("onReport", [metaHex1, bodyHex1]);
+    const receiverGas  = await ethers.provider.estimateGas({
+      from: await mockForwarder.getAddress(),
+      to:   await receiver.getAddress(),
+      data: rcData1,
+    });
+
+    // ── Part A: too-low gasLimit → result=false, vault untouched ──────────────
+    // Give the receiver only 40% of what it needs (via the double 63/64 path).
+    // The 250k base covers: report() overhead + this.route() cold storage writes
+    // (s_transmissions slot cold SSTORE = 20k) + ERC165 check + route() return path.
+    // The forwarder catches the OOG in assembly call() and emits result=false.
+    const tooLow  = 250_000n + BigInt(Math.ceil(Number(receiverGas) * 0.4));
+    const fwdAddr = (await mockForwarder.getAddress()).toLowerCase();
+
+    const txLow   = await mockForwarder.connect(alice).report(
+      await receiver.getAddress(), dntReport1, "0x", [], { gasLimit: tooLow }
+    );
+    const rcptLow = await txLow.wait();
+    const rpLow   = rcptLow.logs.find(l => l.address.toLowerCase() === fwdAddr);
+    expect(rpLow, "ReportProcessed must be emitted even on OOG").to.not.be.undefined;
+    const decLow  = mockForwarder.interface.parseLog(rpLow);
+    expect(decLow.args.result, "too-low gas: result must be false").to.equal(false);
+    expect(await vault.depositsFrozen(), "vault must not be frozen after OOG report").to.equal(false);
+
+    // ── Part B: relay-computed gasLimit → result=true, vault frozen ────────────
+    // Same formula as relay-nvda.js: (receiverGas + 100k overhead) × 1.5, min 1.5M.
+    // Fresh rawReport with a new _ts so lastAcceptedObservedAt check passes.
+    const dntReport2 = buildRawReport(NVDA_COIN, 3, 3);
+    const FORWARDER_OVERHEAD = 100_000n;
+    const MIN_GAS_LIMIT      = 1_500_000n;
+    const estimated  = BigInt(Math.ceil(Number(receiverGas + FORWARDER_OVERHEAD) * 1.5));
+    const gasLimitOk = estimated < MIN_GAS_LIMIT ? MIN_GAS_LIMIT : estimated;
+
+    const txOk    = await mockForwarder.connect(alice).report(
+      await receiver.getAddress(), dntReport2, "0x", [], { gasLimit: gasLimitOk }
+    );
+    const rcptOk  = await txOk.wait();
+    const rpOk    = rcptOk.logs.find(l => l.address.toLowerCase() === fwdAddr);
+    expect(rpOk, "ReportProcessed must exist").to.not.be.undefined;
+    const decOk   = mockForwarder.interface.parseLog(rpOk);
+    expect(decOk.args.result, "relay gasLimit: result must be true").to.equal(true);
+    expect(await vault.depositsFrozen(), "vault must be frozen after DO_NOT_TRUST").to.equal(true);
+  });
 });
