@@ -58,12 +58,13 @@ async function main() {
 
   const now = BigInt(Math.floor(Date.now() / 1000));
 
-  const [paused, depFrozen, holdCount, cooldown, eventId] = await Promise.all([
+  const [paused, depFrozen, holdCount, cooldown, eventId, latestBlock] = await Promise.all([
     vault.paused(),
     vault.depositsFrozen(),
     ledger.activeHoldCount(NVDADemoVault),
     registry.recoveryCooldown(),
     registry.getActiveEventId(NVDA_COIN),
+    provider.getBlockNumber(),
   ]);
 
   console.log("══════════════════════════════════════════════════════════");
@@ -84,6 +85,29 @@ async function main() {
   // Event
   if (eventId === ethers.ZeroHash) {
     console.log("NVDA depeg event:     none (no active event)");
+
+    // Show the most recent terminated event for NVDA_COIN
+    const TERM_TOPIC  = ethers.id("EventTerminated(bytes32,address,uint8)");
+    const COIN_TOPIC  = ethers.zeroPadValue(NVDA_COIN, 32);
+    let lastLog = null;
+    try {
+      const logs = await provider.getLogs({
+        address:   NVDADemoEventRegistry,
+        topics:    [TERM_TOPIC, null, COIN_TOPIC],
+        fromBlock: Math.max(0, latestBlock - 2_000_000),
+        toBlock:   "latest",
+      });
+      if (logs.length > 0) lastLog = logs[logs.length - 1];
+    } catch { /* RPC range rejected — skip history */ }
+
+    if (lastLog) {
+      const [terminal] = ethers.AbiCoder.defaultAbiCoder().decode(["uint8"], lastLog.data);
+      const stateName  = STATE_NAMES[Number(terminal)] ?? `unknown(${terminal})`;
+      const lastId     = lastLog.topics[1];
+      const blk        = await provider.getBlock(lastLog.blockNumber);
+      const closedAt   = new Date(Number(blk.timestamp) * 1000).toISOString();
+      console.log(`Last event:           ${lastId.slice(0, 18)}… closed ${stateName} at ${closedAt}`);
+    }
   } else {
     const ev        = await registry.getDepegEvent(eventId);
     const stateName = STATE_NAMES[Number(ev.state)] ?? `unknown(${ev.state})`;
