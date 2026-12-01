@@ -26,6 +26,7 @@ const { ethers }  = require("ethers");
 const https       = require("https");
 const path        = require("path");
 const fs          = require("fs");
+const crypto      = require("crypto");
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -33,6 +34,10 @@ const ROOT           = path.resolve(__dirname, "../../..");
 const DEFAULT_RPC    = "https://sepolia-rollup.arbitrum.io/rpc";
 const RWA_WATCH_URL  = "https://rwa-watch.netlify.app/api/check?asset=NVDA";
 const NVDA_COIN      = "0x000000000000000000000000000000004e564441";
+
+// Chainlink Keystone forwarder header constants (must match MockKeystoneForwarder.sol)
+const METADATA_LENGTH           = 109;
+const FORWARDER_METADATA_LENGTH = 45;
 
 // signal level per verdict
 const VERDICT_MAP = {
@@ -89,15 +94,52 @@ function fetchJson(url) {
   });
 }
 
-function encodeReport(coin, level, score) {
+function buildRawReport(coin, level, score, walletAddr) {
   const coder      = ethers.AbiCoder.defaultAbiCoder();
   const price18    = level > 0 ? 940_000_000_000_000_000n : 1_000_000_000_000_000_000n;
   const devBps     = level > 0 ? 600n : 0n;
   const observedAt = BigInt(Math.floor(Date.now() / 1000));
-  return coder.encode(
+  const body = coder.encode(
     ["address[]","uint256[]","uint256[]","uint8[]","bytes[]","uint8","uint8","uint256"],
     [[coin],[price18],[devBps],[level],["0x"],score,0,observedAt]
   );
+
+  // 109-byte Chainlink Keystone metadata header (matches _getMetadata assembly offsets)
+  // [0]      version
+  // [1:33]   workflowExecutionId (bytes32)
+  // [33:37]  timestamp (uint32 big-endian)
+  // [37:41]  donId (uint32) — zero for mock
+  // [41:45]  donConfigVersion (uint32) — zero for mock
+  // [45:77]  workflowCID (bytes32) — FORWARDER_METADATA_LENGTH starts here
+  // [77:87]  workflowName (bytes10)
+  // [87:107] workflowOwner (address, 20 bytes)
+  // [107:109] reportId (bytes2)
+  const header = Buffer.alloc(METADATA_LENGTH, 0);
+  header[0] = 0x01; // version
+
+  const wfExecId = crypto.randomBytes(32);
+  wfExecId.copy(header, 1); // [1:33]
+
+  const ts = Math.floor(Date.now() / 1000);
+  header[33] = (ts >>> 24) & 0xff; // [33:37] timestamp uint32 BE
+  header[34] = (ts >>> 16) & 0xff;
+  header[35] = (ts >>>  8) & 0xff;
+  header[36] = (ts       ) & 0xff;
+
+  // [37:45] donId + donConfigVersion — already zero
+
+  const wfCID = Buffer.from(ethers.getBytes(ethers.id("NVDA-relay-v1")));
+  wfCID.copy(header, 45); // [45:77] workflowCID
+
+  Buffer.from("nvda-relay").copy(header, 77); // [77:87] workflowName (10 bytes)
+
+  const ownerBytes = Buffer.from(ethers.getBytes(walletAddr));
+  ownerBytes.copy(header, 87); // [87:107] workflowOwner
+
+  header[107] = 0x00; // [107:109] reportId = 0x0001
+  header[108] = 0x01;
+
+  return ethers.concat([header, body]);
 }
 
 async function vaultStateStr(vault) {
@@ -173,7 +215,7 @@ async function main() {
   }
 
   const { level, score, label } = mapping;
-  const rawReport = encodeReport(NVDA_COIN, level, score);
+  const rawReport = buildRawReport(NVDA_COIN, level, score, wallet.address);
 
   // ── Vault state before ─────────────────────────────────────────────────────
   const stateBefore = await vaultStateStr(vault);
@@ -207,55 +249,84 @@ async function main() {
   }
 
   // ── Pre-flight simulation ──────────────────────────────────────────────────
-  // MockKeystoneForwarder.report() wraps the receiver call in try/catch and emits
-  // ReportProcessed(success=false) instead of reverting — so a staticCall on the
-  // forwarder always succeeds, even when the receiver would reject the report.
-  // We must eth_call the RECEIVER directly (from=forwarder) to surface real reverts
-  // such as ReportTooOld, UnauthorizedForwarder, or abi.decode panics.
-  console.log("Pre-flight simulation (eth_call on receiver, from=forwarder)...");
-  {
-    const onReportSel = ethers.id("onReport(bytes,bytes)").slice(0, 10);
-    const rcIface     = new ethers.Interface([
-      "function onReport(bytes calldata metadata, bytes calldata report) external",
-    ]);
-    const preflightData = rcIface.encodeFunctionData("onReport", ["0x", rawReport]);
-    try {
-      await provider.call({ from: forwarderAddr, to: receiverAddr, data: preflightData });
-      console.log("Simulation OK\n");
-    } catch (err) {
-      const data = err.data ?? err.info?.error?.data ?? err.info?.error?.error?.data;
-      let msg;
-      if (data && data.length >= 10) {
-        const sel = data.slice(0, 10).toLowerCase();
-        if (sel === "0x4e487b71") {
-          const code = data.length >= 74 ? BigInt("0x" + data.slice(10, 74)) : -1n;
-          msg = code === 0x22n
-            ? "Panic(0x22) — abi.decode failed on report bytes (arg-order bug?)"
-            : `Panic(0x${code.toString(16)})`;
-        } else {
-          const SELS = {
-            [ethers.id("UnauthorizedForwarder(address)").slice(0,10).toLowerCase()]:
-              "UnauthorizedForwarder — receiver does not recognise this forwarder",
-            [ethers.id("ReportTooOld(uint256,uint256,uint256)").slice(0,10).toLowerCase()]:
-              "ReportTooOld — observedAt too old; report will be stale when mined",
-            [ethers.id("ReportFromFuture(uint256,uint256)").slice(0,10).toLowerCase()]:
-              "ReportFromFuture — observedAt is too far ahead of block timestamp",
-            [ethers.id("DuplicateCoin(address)").slice(0,10).toLowerCase()]:
-              "DuplicateCoin — same coin address listed twice in report",
-            [ethers.id("InvalidMetadata(uint256)").slice(0,10).toLowerCase()]:
-              "InvalidMetadata — workflow metadata too short",
-          };
-          msg = SELS[sel] ?? `custom error ${data.slice(0, 10)}`;
-        }
-      } else {
-        msg = (err.shortMessage ?? err.message ?? String(err)).slice(0, 200);
+  // Two-stage preflight matching exactly what the real forwarder does on-chain:
+  //   Stage 1: eth_call forwarder.report (from=wallet) — catches InvalidReport
+  //            (rawReport < 109 bytes) before we waste gas.
+  //   Stage 2: eth_call receiver.onReport(metadata, body) (from=forwarder) —
+  //            catches every receiver revert: ReportTooOld, UnauthorizedForwarder,
+  //            Panic(0x22) abi.decode, etc.  The forwarder wraps onReport in
+  //            assembly call() so it never re-throws, making a staticCall on the
+  //            forwarder useless; we must call the receiver directly.
+  const KNOWN_SELS = {
+    [ethers.id("UnauthorizedForwarder(address)").slice(0,10).toLowerCase()]:
+      "UnauthorizedForwarder — receiver does not recognise this forwarder",
+    [ethers.id("ReportTooOld(uint256,uint256,uint256)").slice(0,10).toLowerCase()]:
+      "ReportTooOld — observedAt too old; report will be stale when mined",
+    [ethers.id("ReportFromFuture(uint256,uint256)").slice(0,10).toLowerCase()]:
+      "ReportFromFuture — observedAt is too far ahead of block timestamp",
+    [ethers.id("DuplicateCoin(address)").slice(0,10).toLowerCase()]:
+      "DuplicateCoin — same coin address listed twice in report",
+    [ethers.id("InvalidMetadata(uint256)").slice(0,10).toLowerCase()]:
+      "InvalidMetadata — workflow metadata too short",
+    [ethers.id("InvalidReport()").slice(0,10).toLowerCase()]:
+      "InvalidReport — rawReport < 109 bytes (missing Keystone metadata header)",
+  };
+  function decodeRevertMsg(err) {
+    const data = err.data ?? err.info?.error?.data ?? err.info?.error?.error?.data;
+    if (data && data.length >= 10) {
+      const sel = data.slice(0, 10).toLowerCase();
+      if (sel === "0x4e487b71") {
+        const code = data.length >= 74 ? BigInt("0x" + data.slice(10, 74)) : -1n;
+        return code === 0x22n
+          ? "Panic(0x22) — abi.decode failed on report body (header/body split wrong?)"
+          : `Panic(0x${code.toString(16)})`;
       }
-      console.error(`Simulation FAILED: ${msg}`);
+      return KNOWN_SELS[sel] ?? `custom error ${data.slice(0, 10)}`;
+    }
+    return (err.shortMessage ?? err.message ?? String(err)).slice(0, 200);
+  }
+
+  // rawReport is a Uint8Array (from ethers.concat); slice into header+body parts
+  const rawBytes    = ethers.getBytes(rawReport);
+  const metadataHex = ethers.hexlify(rawBytes.slice(FORWARDER_METADATA_LENGTH, METADATA_LENGTH));
+  const bodyHex     = ethers.hexlify(rawBytes.slice(METADATA_LENGTH));
+
+  // Stage 1: call forwarder.report (from=wallet)
+  console.log("Pre-flight stage 1: eth_call forwarder.report (from=wallet)...");
+  {
+    const fwdIface = new ethers.Interface([
+      "function report(address receiver, bytes calldata rawReport, bytes calldata reportContext, bytes[] calldata signatures) external",
+    ]);
+    const fwdData = fwdIface.encodeFunctionData("report", [receiverAddr, rawReport, "0x", []]);
+    try {
+      await provider.call({ from: wallet.address, to: forwarderAddr, data: fwdData });
+      console.log("  Stage 1 OK");
+    } catch (err) {
+      console.error(`  Stage 1 FAILED: ${decodeRevertMsg(err)}`);
       console.error("Transaction not sent.");
       process.exitCode = 1;
       return;
     }
   }
+
+  // Stage 2: call receiver.onReport(metadata, body) (from=forwarder)
+  console.log("Pre-flight stage 2: eth_call receiver.onReport (from=forwarder)...");
+  {
+    const rcIface   = new ethers.Interface([
+      "function onReport(bytes calldata metadata, bytes calldata report) external",
+    ]);
+    const rcData = rcIface.encodeFunctionData("onReport", [metadataHex, bodyHex]);
+    try {
+      await provider.call({ from: forwarderAddr, to: receiverAddr, data: rcData });
+      console.log("  Stage 2 OK");
+    } catch (err) {
+      console.error(`  Stage 2 FAILED: ${decodeRevertMsg(err)}`);
+      console.error("Transaction not sent.");
+      process.exitCode = 1;
+      return;
+    }
+  }
+  console.log();
 
   // ── Send ───────────────────────────────────────────────────────────────────
   console.log("Sending via MockKeystoneForwarder.report(receiver, rawReport, '0x', [])...");

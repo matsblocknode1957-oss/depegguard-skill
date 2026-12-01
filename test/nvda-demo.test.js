@@ -1,6 +1,7 @@
 "use strict";
-const fs   = require("fs");
-const path = require("path");
+const fs     = require("fs");
+const path   = require("path");
+const crypto = require("crypto");
 /**
  * nvda-demo.test.js
  *
@@ -41,6 +42,46 @@ async function sendReport(forwarder, receiverContract, coin, level, score) {
   const rawReport = encodeReport(coin, level, score);
   const tx = await receiverContract.connect(forwarder).onReport("0x", rawReport);
   return tx.wait();
+}
+
+// Header layout constants (must match MockKeystoneForwarder.sol)
+const METADATA_LENGTH           = 109;
+const FORWARDER_METADATA_LENGTH = 45;
+
+// buildRawReport — prepends the 109-byte Chainlink Keystone metadata header to
+// the ABI-encoded report body.  overrideObservedAt allows injecting a stale ts.
+function buildRawReport(coin, signalLevel, compositeScore, overrideObservedAt) {
+  const observedAt   = overrideObservedAt !== undefined ? overrideObservedAt : ++_ts;
+  const price18      = signalLevel > 0 ? 940_000_000_000_000_000n : 1_000_000_000_000_000_000n;
+  const deviationBps = signalLevel > 0 ? 600n : 0n;
+  const body = coder.encode(
+    ["address[]","uint256[]","uint256[]","uint8[]","bytes[]","uint8","uint8","uint256"],
+    [[coin],[price18],[deviationBps],[signalLevel],["0x"],compositeScore,0,observedAt]
+  );
+
+  // 109-byte header — matches _getMetadata assembly offsets in MockKeystoneForwarder.sol:
+  // [0]      version
+  // [1:33]   workflowExecutionId (random bytes32)
+  // [33:37]  timestamp (uint32 big-endian)
+  // [37:45]  donId + donConfigVersion — zero for mock
+  // [45:77]  workflowCID (FORWARDER_METADATA_LENGTH starts here)
+  // [77:87]  workflowName (bytes10)
+  // [87:107] workflowOwner (address) — zero; guard skipped when expectedWorkflowOwner=0
+  // [107:109] reportId (bytes2)
+  const header = Buffer.alloc(METADATA_LENGTH, 0);
+  header[0] = 0x01;
+  crypto.randomBytes(32).copy(header, 1);
+  const ts = Number(observedAt);
+  header[33] = (ts >>> 24) & 0xff;
+  header[34] = (ts >>> 16) & 0xff;
+  header[35] = (ts >>>  8) & 0xff;
+  header[36] = (ts       ) & 0xff;
+  Buffer.from(ethers.getBytes(ethers.id("NVDA-relay-v1"))).copy(header, 45);
+  Buffer.from("nvda-relay").copy(header, 77);
+  header[107] = 0x00;
+  header[108] = 0x01;
+
+  return ethers.concat([header, body]);
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -351,9 +392,11 @@ describe("Guard — buildProtectedSet covers all existing stacks", function () {
 // using the same encoding that relay-nvda.js uses, confirming that the
 // forwarder-to-receiver plumbing is correct end-to-end.
 //
-// MockKeystoneForwarder.report(receiver, rawReport, reportContext, sigs) calls
-// receiver.onReport(reportContext, rawReport) — args swapped.  Passing empty
-// rawReport reverts the forwarder with InvalidReport() (0xb55ac754).
+// Source: smartcontractkit/chainlink-evm contracts/cre/src/dev/MockKeystoneForwarder.sol
+// rawReport = 109-byte Keystone metadata header + ABI body.
+// report() slices: metadata = rawReport[45:109], validatedReport = rawReport[109:]
+// then calls receiver.onReport(metadata, validatedReport).
+// Passing rawReport < 109 bytes reverts with InvalidReport().
 
 describe("NVDA Demo — MockKeystoneForwarder forwarder-path", function () {
   let governance, alice;
@@ -407,11 +450,8 @@ describe("NVDA Demo — MockKeystoneForwarder forwarder-path", function () {
   });
 
   it("CAUTION report opens WATCH via forwarder.report(receiver, rawReport, '0x', [])", async function () {
-    // Same encoding as relay-nvda.js encodeReport(): 8-tuple ABI, level=1 score=1
-    const rawReport = encodeReport(NVDA_COIN, 1, 1);
-
-    // relay-nvda.js encoding: rawReport (ABI payload) in arg2, "0x" in arg3 (reportContext)
-    // Forwarder swaps: calls receiver.onReport("0x", rawReport) → opens WATCH event
+    // rawReport = 109-byte header + ABI body, matching relay-nvda.js buildRawReport()
+    const rawReport = buildRawReport(NVDA_COIN, 1, 1);
     await mockForwarder.connect(alice).report(
       await receiver.getAddress(),
       rawReport,
@@ -423,26 +463,24 @@ describe("NVDA Demo — MockKeystoneForwarder forwarder-path", function () {
     expect(eventId).to.not.equal(ethers.ZeroHash, "WATCH event must be opened on CAUTION");
   });
 
-  it("swapped relay arg order: rawReport='0x' reverts with InvalidReport()", async function () {
-    // This replicates the bug introduced by the arg swap:
-    // forwarder.report(receiver, "0x", rawReport, []) → InvalidReport() at the forwarder
-    const rawReport = encodeReport(NVDA_COIN, 1, 1);
+  it("short rawReport (< 109 bytes) reverts with InvalidReport()", async function () {
+    // The forwarder requires rawReport.length >= METADATA_LENGTH (109).
+    // An empty rawReport is rejected before the receiver is ever called.
     await expect(
       mockForwarder.connect(alice).report(
         await receiver.getAddress(),
-        "0x",        // empty rawReport — forwarder rejects before calling receiver
-        rawReport,
+        "0x",   // 0 bytes — rejected immediately with InvalidReport()
+        "0x",
         []
       )
     ).to.be.revertedWithCustomError(mockForwarder, "InvalidReport");
   });
 
   it("CAUTION report: ReportProcessed emits success=true and reportCount increments to 1", async function () {
-    // Explicit check that would have caught yesterday's on-chain failure.
-    // Yesterday's tx used the same arg order but got ReportProcessed(success=false) —
-    // the receiver reverted because rawReport was in the wrong slot (before Session-2 fix),
-    // causing abi.decode("0x", ...) to panic.  This test asserts success=true explicitly.
-    const rawReport = encodeReport(NVDA_COIN, 1, 1);
+    // Explicit check that would have caught the on-chain failure where ReportProcessed
+    // emitted success=false because rawReport had no metadata header and the forwarder
+    // passed misaligned bytes to onReport, triggering Panic(0x22) in abi.decode.
+    const rawReport = buildRawReport(NVDA_COIN, 1, 1);
     const tx      = await mockForwarder.connect(alice).report(
       await receiver.getAddress(), rawReport, "0x", []
     );
@@ -453,7 +491,7 @@ describe("NVDA Demo — MockKeystoneForwarder forwarder-path", function () {
     expect(rpLog, "ReportProcessed log must exist").to.not.be.undefined;
     const decoded = mockForwarder.interface.parseLog(rpLog);
     expect(decoded.name).to.equal("ReportProcessed");
-    expect(decoded.args.success, "receiver must accept report (success=true)").to.equal(true);
+    expect(decoded.args.result, "receiver must accept report (result=true)").to.equal(true);
 
     const count = await receiver.reportCount();
     expect(count).to.equal(1n, "reportCount must be 1 after one accepted report");
@@ -475,21 +513,20 @@ describe("NVDA Demo — MockKeystoneForwarder forwarder-path", function () {
       1n                 // maxReportAge = 1 second
     );
 
-    const blockTs      = BigInt((await ethers.provider.getBlock("latest")).timestamp);
-    const staleObsAt   = blockTs - 2n;         // 2 seconds old → exceeds maxReportAge=1
-    const staleReport  = coder.encode(
-      ["address[]","uint256[]","uint256[]","uint8[]","bytes[]","uint8","uint8","uint256"],
-      [[NVDA_COIN],[940_000_000_000_000_000n],[600n],[1],["0x"],1,0,staleObsAt]
-    );
+    const blockTs        = BigInt((await ethers.provider.getBlock("latest")).timestamp);
+    const staleObsAt     = blockTs - 2n;  // 2 seconds old → exceeds maxReportAge=1
+    const staleRawReport = buildRawReport(NVDA_COIN, 1, 1, staleObsAt);
 
-    // Old preflight: staticCall on forwarder — passes silently even though receiver will reject
+    // Old preflight: staticCall on forwarder — passes silently even though receiver will
+    // reject with ReportTooOld.  The forwarder catches the revert in assembly call(),
+    // stores success=false, and returns without throwing.
     await expect(
-      mockForwarder.report.staticCall(await tightReceiver.getAddress(), staleReport, "0x", [])
+      mockForwarder.report.staticCall(await tightReceiver.getAddress(), staleRawReport, "0x", [])
     ).not.to.be.reverted;
 
     // Actual send: forwarder emits ReportProcessed(success=false) — receiver reverted
     const tx      = await mockForwarder.connect(alice).report(
-      await tightReceiver.getAddress(), staleReport, "0x", []
+      await tightReceiver.getAddress(), staleRawReport, "0x", []
     );
     const receipt = await tx.wait();
 
@@ -497,7 +534,7 @@ describe("NVDA Demo — MockKeystoneForwarder forwarder-path", function () {
     const rpLog   = receipt.logs.find(l => l.address.toLowerCase() === fwdAddr);
     expect(rpLog, "ReportProcessed log must exist").to.not.be.undefined;
     const decoded = mockForwarder.interface.parseLog(rpLog);
-    expect(decoded.args.success, "stale report must be rejected (success=false)").to.equal(false);
+    expect(decoded.args.result, "stale report must be rejected (result=false)").to.equal(false);
 
     const count = await tightReceiver.reportCount();
     expect(count).to.equal(0n, "reportCount must be 0 — receiver never ran reportCount++");
