@@ -57,13 +57,14 @@ async function main() {
       reg.hasRole(govRole,      DEPLOYER),
     ]);
 
-    function row(name, has) {
-      return `  ${has ? "YES" : " no"}  deployer has ${name}${has ? "  ← leftover" : ""}`;
+    function row(name, has, isGov = false) {
+      const marker = has ? (isGov ? "  (governance — intentional)" : "  ← leftover") : "";
+      return `  ${has ? "YES" : " no"}  deployer has ${name}${marker}`;
     }
     console.log(row("REPORTER_ROLE",          hasReporter));
     console.log(row("ACTION_ROLE",            hasAction));
     console.log(row("PAUSE_COORDINATOR_ROLE", hasPause));
-    console.log(row("GOVERNANCE_ROLE",        hasGov));
+    console.log(row("GOVERNANCE_ROLE",        hasGov, true));
     console.log();
   }
 }
