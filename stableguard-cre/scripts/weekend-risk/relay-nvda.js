@@ -207,31 +207,54 @@ async function main() {
   }
 
   // ── Pre-flight simulation ──────────────────────────────────────────────────
-  // MockKeystoneForwarder passes report(receiver, rawReport, reportContext, sigs)
-  // to receiver.onReport(reportContext, rawReport) — args are SWAPPED.
-  // The receiver abi.decodes its SECOND param (rawReport), so the ABI payload
-  // must go into rawReport (arg2) and "0x" into reportContext (arg3).
-  // A staticCall here catches InvalidReport() (0xb55ac754) or other forwarder
-  // errors before spending gas on a transaction that would revert.
-  console.log("Pre-flight simulation (staticCall)...");
-  try {
-    await forwarder.report.staticCall(receiverAddr, rawReport, "0x", []);
-    console.log("Simulation OK\n");
-  } catch (err) {
-    const data = err.data ?? err.info?.error?.data ?? err.info?.error?.error?.data;
-    let msg;
-    if (data) {
-      if (data.startsWith("0xb55ac754"))
-        msg = "InvalidReport() — rawReport is empty or malformed";
-      else
-        msg = `custom error ${data.slice(0, 10)}`;
-    } else {
-      msg = (err.shortMessage ?? err.message ?? String(err)).slice(0, 200);
+  // MockKeystoneForwarder.report() wraps the receiver call in try/catch and emits
+  // ReportProcessed(success=false) instead of reverting — so a staticCall on the
+  // forwarder always succeeds, even when the receiver would reject the report.
+  // We must eth_call the RECEIVER directly (from=forwarder) to surface real reverts
+  // such as ReportTooOld, UnauthorizedForwarder, or abi.decode panics.
+  console.log("Pre-flight simulation (eth_call on receiver, from=forwarder)...");
+  {
+    const onReportSel = ethers.id("onReport(bytes,bytes)").slice(0, 10);
+    const rcIface     = new ethers.Interface([
+      "function onReport(bytes calldata metadata, bytes calldata report) external",
+    ]);
+    const preflightData = rcIface.encodeFunctionData("onReport", ["0x", rawReport]);
+    try {
+      await provider.call({ from: forwarderAddr, to: receiverAddr, data: preflightData });
+      console.log("Simulation OK\n");
+    } catch (err) {
+      const data = err.data ?? err.info?.error?.data ?? err.info?.error?.error?.data;
+      let msg;
+      if (data && data.length >= 10) {
+        const sel = data.slice(0, 10).toLowerCase();
+        if (sel === "0x4e487b71") {
+          const code = data.length >= 74 ? BigInt("0x" + data.slice(10, 74)) : -1n;
+          msg = code === 0x22n
+            ? "Panic(0x22) — abi.decode failed on report bytes (arg-order bug?)"
+            : `Panic(0x${code.toString(16)})`;
+        } else {
+          const SELS = {
+            [ethers.id("UnauthorizedForwarder(address)").slice(0,10).toLowerCase()]:
+              "UnauthorizedForwarder — receiver does not recognise this forwarder",
+            [ethers.id("ReportTooOld(uint256,uint256,uint256)").slice(0,10).toLowerCase()]:
+              "ReportTooOld — observedAt too old; report will be stale when mined",
+            [ethers.id("ReportFromFuture(uint256,uint256)").slice(0,10).toLowerCase()]:
+              "ReportFromFuture — observedAt is too far ahead of block timestamp",
+            [ethers.id("DuplicateCoin(address)").slice(0,10).toLowerCase()]:
+              "DuplicateCoin — same coin address listed twice in report",
+            [ethers.id("InvalidMetadata(uint256)").slice(0,10).toLowerCase()]:
+              "InvalidMetadata — workflow metadata too short",
+          };
+          msg = SELS[sel] ?? `custom error ${data.slice(0, 10)}`;
+        }
+      } else {
+        msg = (err.shortMessage ?? err.message ?? String(err)).slice(0, 200);
+      }
+      console.error(`Simulation FAILED: ${msg}`);
+      console.error("Transaction not sent.");
+      process.exitCode = 1;
+      return;
     }
-    console.error(`Simulation FAILED: ${msg}`);
-    console.error("Transaction not sent.");
-    process.exitCode = 1;
-    return;
   }
 
   // ── Send ───────────────────────────────────────────────────────────────────

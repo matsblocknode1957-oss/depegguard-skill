@@ -436,4 +436,70 @@ describe("NVDA Demo — MockKeystoneForwarder forwarder-path", function () {
       )
     ).to.be.revertedWithCustomError(mockForwarder, "InvalidReport");
   });
+
+  it("CAUTION report: ReportProcessed emits success=true and reportCount increments to 1", async function () {
+    // Explicit check that would have caught yesterday's on-chain failure.
+    // Yesterday's tx used the same arg order but got ReportProcessed(success=false) —
+    // the receiver reverted because rawReport was in the wrong slot (before Session-2 fix),
+    // causing abi.decode("0x", ...) to panic.  This test asserts success=true explicitly.
+    const rawReport = encodeReport(NVDA_COIN, 1, 1);
+    const tx      = await mockForwarder.connect(alice).report(
+      await receiver.getAddress(), rawReport, "0x", []
+    );
+    const receipt = await tx.wait();
+
+    const fwdAddr = (await mockForwarder.getAddress()).toLowerCase();
+    const rpLog   = receipt.logs.find(l => l.address.toLowerCase() === fwdAddr);
+    expect(rpLog, "ReportProcessed log must exist").to.not.be.undefined;
+    const decoded = mockForwarder.interface.parseLog(rpLog);
+    expect(decoded.name).to.equal("ReportProcessed");
+    expect(decoded.args.success, "receiver must accept report (success=true)").to.equal(true);
+
+    const count = await receiver.reportCount();
+    expect(count).to.equal(1n, "reportCount must be 1 after one accepted report");
+  });
+
+  it("stale report: ReportProcessed success=false, reportCount stays 0 (old staticCall preflight would have missed this)", async function () {
+    // Deploy a receiver with maxReportAge=1s to easily trigger ReportTooOld.
+    // This demonstrates why the preflight must eth_call the RECEIVER directly
+    // rather than staticCall the forwarder: the forwarder try/catch absorbs the
+    // receiver revert, so staticCall on the forwarder always returns without throwing.
+    const ReceiverFactory = await ethers.getContractFactory("StableGuardCREReceiver");
+    const tightReceiver   = await ReceiverFactory.deploy(
+      await mockForwarder.getAddress(),
+      await exposureReg.getAddress(),
+      await eventReg.getAddress(),
+      await vault.getAddress(),
+      LOCAL_CHAIN_SEL,
+      await holdLedger.getAddress(),
+      1n                 // maxReportAge = 1 second
+    );
+
+    const blockTs      = BigInt((await ethers.provider.getBlock("latest")).timestamp);
+    const staleObsAt   = blockTs - 2n;         // 2 seconds old → exceeds maxReportAge=1
+    const staleReport  = coder.encode(
+      ["address[]","uint256[]","uint256[]","uint8[]","bytes[]","uint8","uint8","uint256"],
+      [[NVDA_COIN],[940_000_000_000_000_000n],[600n],[1],["0x"],1,0,staleObsAt]
+    );
+
+    // Old preflight: staticCall on forwarder — passes silently even though receiver will reject
+    await expect(
+      mockForwarder.report.staticCall(await tightReceiver.getAddress(), staleReport, "0x", [])
+    ).not.to.be.reverted;
+
+    // Actual send: forwarder emits ReportProcessed(success=false) — receiver reverted
+    const tx      = await mockForwarder.connect(alice).report(
+      await tightReceiver.getAddress(), staleReport, "0x", []
+    );
+    const receipt = await tx.wait();
+
+    const fwdAddr = (await mockForwarder.getAddress()).toLowerCase();
+    const rpLog   = receipt.logs.find(l => l.address.toLowerCase() === fwdAddr);
+    expect(rpLog, "ReportProcessed log must exist").to.not.be.undefined;
+    const decoded = mockForwarder.interface.parseLog(rpLog);
+    expect(decoded.args.success, "stale report must be rejected (success=false)").to.equal(false);
+
+    const count = await tightReceiver.reportCount();
+    expect(count).to.equal(0n, "reportCount must be 0 — receiver never ran reportCount++");
+  });
 });
